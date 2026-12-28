@@ -1,7 +1,7 @@
-//! Image summarizer with a content-addressed disk cache, ported from
-//! image_summarizer.py. The cache is keyed by sha256(image bytes) so identical
-//! images summarize once; writes are atomic (temp file + rename). The RAG prompt
-//! and temperature (0.1) match the Python.
+//! Vision-LLM figure/chart analysis and hybrid table-to-table repair with a
+//! content-addressed disk cache. Cache keys hash the task namespace, image
+//! bytes, model id, and full prompt/context payload; writes are atomic
+//! (temp file + rename).
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -11,25 +11,108 @@ use std::sync::OnceLock;
 
 use crate::llm::LlmConfig;
 
-/// The RAG-optimized prompt, copied verbatim from image_summarizer.py so cache
-/// keys and outputs stay comparable with the Python.
-const RAG_PROMPT: &str = r#"
-        You are an elite multimodal document-retrieval assistant.
-Your task is to analyze the provided image and generate a concise, highly search-optimized Markdown summary to be indexed in a text-based RAG system.
+/// Maximum UTF-8 byte length of `<local_extraction>` embedded in the hybrid
+/// table-to-table repair prompt so huge tables cannot blow model context windows.
+pub const MAX_LOCAL_TABLE_PROMPT_BYTES: usize = 12_000;
 
-Structure your output exactly using the following sections. Do not include any conversational filler (e.g., "Here is the summary").
+/// Cache namespace for unified RAG figure analysis with automatic chart-to-table.
+pub const FIGURE_CACHE_TAG: &str = "figure_v2";
 
-### 1. Meta-data & Core Insight
-- **Format & Topic**: [Visual Format, e.g., Line Chart, Flowchart] illustrating [Primary Topic].
-- **Key Takeaway**: A 1-2 sentence summary of the central message, trend, or conclusion.
+/// Cache namespace for RAG figure analysis with chart-to-table disabled.
+pub const FIGURE_NO_TABLE_CACHE_TAG: &str = "figure_v2_no_table";
 
-### 2. Essential Visual & Data Breakdown
-- **Variables & Structure**: Briefly define the axes (X/Y), legends, or core workflow steps. Note any critical data points, color semantics, or statistical markers (e.g., HR, p-values).
-- **Critical Text (OCR)**: Transcribe only the most important titles, labels, and acronyms necessary for keyword retrieval. (Do not transcribe every word if the image is text-heavy).
+/// Cache namespace for hybrid Vision + local table-to-table repair.
+pub const TABLE_REPAIR_CACHE_TAG: &str = "table_repair_v1";
 
-### 3. Semantic Keywords
-- Provide a comma-separated list of 5-8 highly relevant keywords, synonyms, or search phrases a user might query to find this image.
-    "#;
+/// Return the longest prefix of `s` whose UTF-8 byte length is at most `max_bytes`.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let end = (0..=max_bytes)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
+    &s[..end]
+}
+
+/// Build the heading-free, RAG-optimized Vision prompt for a cropped figure.
+///
+/// When `chart_to_table` is `true`, charts/graphs/plots also emit a flat GFM
+/// Markdown data table with exact labels or `~`-prefixed axis estimates. When
+/// `context` is provided (nearby section heading / caption), it is injected in
+/// a `<context>` block to ground acronyms, units, and titles.
+pub fn build_figure_prompt(context: Option<&str>, chart_to_table: bool) -> String {
+    let mut prompt = String::from(
+        "You are a precision multimodal document-extraction assistant producing compact, retrieval-optimized Markdown for a text-based RAG index (dense vector + BM25 search).\n\n\
+Rules:\n\
+- Do NOT use Markdown headings (#, ##, ###) anywhere in your response.\n\
+- Do NOT add conversational filler (e.g., \"Here is the summary\", \"This image shows\").\n\
+- Write self-contained factual statements naming explicit entities, metrics, units, time periods, series/legend labels, extrema, comparisons, and statistical markers (p-values, HR, CI, n, R^2). Avoid dangling pronouns (\"it\", \"this chart\").\n\
+- Transcribe critical titles, axis labels, legends, and acronyms faithfully for keyword retrieval.\n",
+    );
+
+    if chart_to_table {
+        prompt.push_str(
+            "- CHART-TO-TABLE: If the visual is a data chart, graph, plot, heatmap, or visual table (bar, line, scatter, pie, box, stacked, forest plot, etc.), extract its plotted data into a single clean, flat GFM Markdown table with explicit unit-labeled column headers. Transcribe exact printed data labels when visible; when reading values off axes without printed labels, prefix visually estimated values with `~` (e.g., `~42.5`). Never invent unshown series or categories.\n\
+- If the visual is NOT a data chart (e.g., flowchart, architecture diagram, photo, schematic, UI screenshot, logo), omit any Markdown table and capture components, directional flow, states, and key labels under Key Facts.\n",
+        );
+    } else {
+        prompt.push_str(
+            "- Do not emit a Markdown data table; summarize the key quantitative takeaways, variables, structure, and labels concisely under Key Facts.\n",
+        );
+    }
+
+    if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
+        prompt.push_str(
+            "\nUse the surrounding page context below only to disambiguate titles, acronyms, and units—never contradict what is visible in the image:\n<context>\n",
+        );
+        prompt.push_str(ctx);
+        prompt.push_str("\n</context>\n");
+    }
+
+    prompt.push_str("\nOutput strictly using this compact, heading-free layout:\n\n**Visual:** <visual type> — <concise topic or title>\n**Summary:** <1–2 dense, self-contained sentences stating the core finding, trend, or relationship>\n");
+    if chart_to_table {
+        prompt.push_str("\n<flat GFM Markdown table ONLY if the visual is a chart, graph, or plot>\n");
+    }
+    prompt.push_str(
+        "\n**Key Facts:**\n- <exact numbers, units, extrema, comparisons, workflow steps, or critical OCR labels/acronyms>\n\n**Search Terms:** <5–8 comma-separated high-signal domain keywords, entities, acronyms, and synonyms>",
+    );
+    prompt
+}
+
+/// Build the hybrid Vision + local table-to-table repair prompt.
+///
+/// The table image is treated as layout ground truth while `<local_extraction>`
+/// (safely capped at [`MAX_LOCAL_TABLE_PROMPT_BYTES`]) anchors exact text,
+/// numbers, symbols, and footnotes.
+pub fn build_table_repair_prompt(local_table: &str, context: Option<&str>) -> String {
+    let local_capped = truncate_utf8_bytes(local_table.trim(), MAX_LOCAL_TABLE_PROMPT_BYTES);
+    let mut prompt = String::from(
+        "You are a precision document table-reconstruction assistant producing a single RAG-ready flat GitHub-Flavored Markdown (GFM) table.\n\n\
+Rules:\n\
+- Output ONLY one valid flat GFM Markdown table. Do NOT output prose, explanations, Markdown headings (#), or wrapping code fences.\n\
+- Treat the attached table image as the ground truth for visual layout, columns, rows, and alignment; use <local_extraction> to preserve exact spelling, numbers, units, signs, footnotes, and symbols.\n\
+- Flatten multi-level or colspan headers into explicit compound column names (e.g., `2024 - Q1`, `Treatment A (n=120)`).\n\
+- Repeat rowspan or grouped row labels down every covered row so each row is completely self-contained for chunked RAG retrieval.\n\
+- Escape literal pipe characters inside cells as `\\|`. Keep genuinely empty cells blank—never fabricate values.\n",
+    );
+
+    if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
+        prompt.push_str("\nSurrounding page context:\n<context>\n");
+        prompt.push_str(ctx);
+        prompt.push_str("\n</context>\n");
+    }
+
+    if !local_capped.is_empty() {
+        prompt.push_str("\nLocal extraction reference (may contain merged-span HTML or alignment artifacts):\n<local_extraction>\n");
+        prompt.push_str(local_capped);
+        prompt.push_str("\n</local_extraction>\n");
+    }
+
+    prompt.push_str("\nReturn ONLY the reconstructed flat GFM Markdown table.");
+    prompt
+}
 
 /// Cache directory. Resolved and created once per process — this is on the hot
 /// path for every figure on every page, from several threads.
@@ -79,36 +162,39 @@ pub(crate) fn guess_mime(path: &Path) -> &'static str {
     }
 }
 
-/// Content-addressed cache key: sha256 over the image bytes **and** the model and
-/// prompt that will be asked about them.
-///
-/// Keyed on the bytes alone, changing `-m` or editing `RAG_PROMPT` silently
-/// served summaries produced by the old model answering the old question. Hashing
-/// the prompt itself rather than a hand-maintained version number means the key
-/// cannot drift from the prompt.
-pub fn cache_key(image_bytes: &[u8], model: &str) -> String {
+/// Content-addressed cache key covering a task namespace, image bytes, model id,
+/// and the full prompt/context payload separated by NUL bytes so distinct inputs
+/// can never alias.
+pub fn cache_key_for(
+    task_tag: &str,
+    image_bytes: &[u8],
+    model: &str,
+    prompt_and_inputs: &str,
+) -> String {
     let mut h = Sha256::new();
+    h.update(task_tag.as_bytes());
+    h.update([0u8]);
     h.update(image_bytes);
-    // Separators, so (bytes, model) cannot alias a different split of the same
-    // concatenation.
     h.update([0u8]);
     h.update(model.as_bytes());
     h.update([0u8]);
-    h.update(RAG_PROMPT.as_bytes());
+    h.update(prompt_and_inputs.as_bytes());
     hex(&h.finalize())
 }
 
+/// Content-addressed cache key for the default unified RAG figure prompt
+/// (no page context, chart-to-table enabled).
+pub fn cache_key(image_bytes: &[u8], model: &str) -> String {
+    let prompt = build_figure_prompt(None, true);
+    cache_key_for(FIGURE_CACHE_TAG, image_bytes, model, &prompt)
+}
+
 /// The pre-model-keying key: sha256 of the image bytes alone.
-///
-/// Read-only. A cache of already-paid summaries would otherwise be invalidated
-/// wholesale by the key change and have to be re-purchased; entries found under
-/// this key are re-published under the current one, so the migration happens once
-/// and nothing is ever written here again.
 fn legacy_cache_key(image_bytes: &[u8]) -> String {
     hex(&Sha256::digest(image_bytes))
 }
 
-/// Read an already-cached summary for `key`, if one is on disk. Cheap enough to
+/// Read an already-cached entry for `key`, if one is on disk. Cheap enough to
 /// call on the parsing thread (one stat + one small read).
 ///
 /// A blank file is a **miss**: a truncated write (a full disk mid-run) would
@@ -124,8 +210,9 @@ fn cached_summary_in(dir: &Path, key: &str) -> Option<String> {
 }
 
 /// A cached summary for `key`, falling back to the legacy bytes-only key and
-/// migrating any hit forward. Use this rather than [`cached_summary`] wherever the
-/// image bytes are at hand.
+/// migrating any hit forward. Retained for legacy callers; new task namespaces
+/// consult [`cached_summary`] directly so stale pre-upgrade summaries are never
+/// served as chart-to-table or repaired-table outputs.
 pub fn lookup_cached(key: &str, image_bytes: &[u8]) -> Option<String> {
     if let Some(hit) = cached_summary(key) {
         return Some(hit);
@@ -135,30 +222,153 @@ pub fn lookup_cached(key: &str, image_bytes: &[u8]) -> Option<String> {
     Some(legacy)
 }
 
-/// Summarize image bytes whose cache key is already known, consulting and
-/// populating the disk cache. Returns `(summary, was_cache_hit)`.
+/// Count content characters in a local table string (HTML, GFM, or plain text),
+/// ignoring HTML markup tags, pipe delimiters, GFM separator rules, and whitespace.
+fn local_table_content_chars(local_table_text: &str) -> usize {
+    let trimmed = local_table_text.trim_start();
+    if trimmed.starts_with('<') {
+        let mut count = 0usize;
+        let mut in_tag = false;
+        for ch in trimmed.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                c if !in_tag && !c.is_whitespace() => count += 1,
+                _ => {}
+            }
+        }
+        return count;
+    }
+
+    let mut count = 0usize;
+    for line in local_table_text.lines() {
+        let t = line.trim();
+        let is_sep = !t.is_empty()
+            && t.contains('-')
+            && t.chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+        if is_sep {
+            continue;
+        }
+        count += t
+            .chars()
+            .filter(|&c| !c.is_whitespace() && c != '|')
+            .count();
+    }
+    count
+}
+
+/// Validate an LLM table-to-table reply against the original local table text.
 ///
-/// Callers that hash on a producer thread use this directly so worker threads
-/// do no file I/O and no second hash.
+/// Parses the reply via [`crate::markdown::parse_gfm_table`], verifies at least
+/// 2 rows (header + 1 data row), guards against severe truncation (`> 75%`
+/// non-whitespace content loss when the local table has `>= 40` content chars),
+/// and returns `(spanned_table, canonical_aligned_markdown)`.
 ///
 /// # Errors
 ///
-/// When the summary is not cached and the LLM call fails. A failure to *write*
-/// the cache is not an error: the summary has been paid for, so it is returned
-/// uncached.
+/// Returns a concise diagnostic reason when the reply is not a valid GFM table
+/// or fails the truncation sanity check.
+pub fn validate_repaired_table(
+    raw_reply: &str,
+    local_table_text: &str,
+) -> Result<(crate::tables::SpannedTable, String), String> {
+    let Some(spanned) = crate::markdown::parse_gfm_table(raw_reply) else {
+        return Err("LLM response did not contain a valid GFM Markdown table".to_string());
+    };
+    if spanned.num_rows < 2 {
+        return Err("LLM table contained fewer than 2 rows".to_string());
+    }
+    let repaired_chars: usize = spanned
+        .cells
+        .iter()
+        .map(|c| c.text.chars().filter(|ch| !ch.is_whitespace()).count())
+        .sum();
+    if repaired_chars == 0 {
+        return Err("LLM table had no cell content".to_string());
+    }
+    let local_chars = local_table_content_chars(local_table_text);
+    if local_chars >= 40 && repaired_chars * 4 < local_chars {
+        return Err(format!(
+            "LLM table lost >75% of local content ({repaired_chars} vs {local_chars} chars)"
+        ));
+    }
+    let canonical_md = crate::markdown::table_to_markdown(&spanned.grid_text)
+        .trim_end()
+        .to_string();
+    if canonical_md.is_empty() {
+        return Err("LLM table rendered to empty Markdown".to_string());
+    }
+    Ok((spanned, canonical_md))
+}
+
+/// Summarize figure bytes under an already-computed cache key using the
+/// unified RAG + optional chart-to-table prompt, without legacy bytes-only
+/// fallback. Returns `(summary, was_cache_hit)`.
+///
+/// # Errors
+///
+/// When the summary is not cached and the LLM call fails.
+pub(crate) fn summarize_figure_bytes_cached(
+    key: &str,
+    image_bytes: &[u8],
+    mime_type: &str,
+    context: Option<&str>,
+    chart_to_table: bool,
+    llm: &LlmConfig,
+) -> Result<(String, bool)> {
+    if let Some(cached) = cached_summary(key) {
+        return Ok((cached, true));
+    }
+    let prompt = build_figure_prompt(context, chart_to_table);
+    let summary = crate::llm::generate_content(
+        llm,
+        &prompt,
+        Some((image_bytes, mime_type)),
+        /* response_json = */ false,
+        /* temperature = */ 0.1,
+    )?;
+    publish(key, &summary);
+    Ok((summary, false))
+}
+
+/// Repair a cropped table image with local extraction context under an
+/// already-computed cache key. Returns `(raw_llm_reply, was_cache_hit)`.
+///
+/// # Errors
+///
+/// When the repair is not cached and the LLM call fails.
+#[expect(dead_code, reason = "wired into worker pipeline in Task 4")]
+pub(crate) fn repair_table_bytes_cached(
+    key: &str,
+    image_bytes: &[u8],
+    local_table: &str,
+    context: Option<&str>,
+    llm: &LlmConfig,
+) -> Result<(String, bool)> {
+    if let Some(cached) = cached_summary(key) {
+        return Ok((cached, true));
+    }
+    let prompt = build_table_repair_prompt(local_table, context);
+    let raw = crate::llm::generate_content(
+        llm,
+        &prompt,
+        Some((image_bytes, "image/png")),
+        /* response_json = */ false,
+        /* temperature = */ 0.1,
+    )?;
+    publish(key, &raw);
+    Ok((raw, false))
+}
+
+/// Backwards-compatible wrapper used prior to context/chart-to-table plumbing.
 pub(crate) fn summarize_bytes_cached(
     key: &str,
     image_bytes: &[u8],
     mime_type: &str,
     llm: &LlmConfig,
 ) -> Result<(String, bool)> {
-    if let Some(cached) = lookup_cached(key, image_bytes) {
-        return Ok((cached, true));
-    }
-
-    let summary = summarize_image_bytes(image_bytes, mime_type, llm)?;
-    publish(key, &summary);
-    Ok((summary, false))
+    summarize_figure_bytes_cached(key, image_bytes, mime_type, None, true, llm)
 }
 
 /// Write `summary` into the cache under `key`, atomically and best-effort.
@@ -190,33 +400,28 @@ fn publish(key: &str, summary: &str) {
     }
 }
 
-/// Content-addressed summary for an image on disk: reads, hashes, delegates to
-/// `summarize_bytes_cached`. Returns `(summary, was_cache_hit)`.
+/// Content-addressed summary for an image on disk with explicit context and
+/// `chart_to_table` toggle. Returns `(summary, was_cache_hit)`.
 ///
 /// # Errors
 ///
 /// When the image cannot be read, or when the summary call fails.
-pub(crate) fn summarize_image_cached(image_path: &Path, llm: &LlmConfig) -> Result<(String, bool)> {
+pub(crate) fn summarize_image_cached_with(
+    image_path: &Path,
+    context: Option<&str>,
+    chart_to_table: bool,
+    llm: &LlmConfig,
+) -> Result<(String, bool)> {
     let data = std::fs::read(image_path)
         .with_context(|| format!("reading image {}", image_path.display()))?;
-    let key = cache_key(&data, &llm.model);
-    summarize_bytes_cached(&key, &data, guess_mime(image_path), llm)
-}
-
-/// Core LLM vision call for a summary, over raw image bytes. Uncached.
-pub(crate) fn summarize_image_bytes(
-    image_bytes: &[u8],
-    mime_type: &str,
-    llm: &LlmConfig,
-) -> Result<String> {
-    let text = crate::llm::generate_content(
-        llm,
-        RAG_PROMPT,
-        Some((image_bytes, mime_type)),
-        /* response_json = */ false,
-        /* temperature = */ 0.1,
-    )?;
-    Ok(text)
+    let tag = if chart_to_table {
+        FIGURE_CACHE_TAG
+    } else {
+        FIGURE_NO_TABLE_CACHE_TAG
+    };
+    let prompt = build_figure_prompt(context, chart_to_table);
+    let key = cache_key_for(tag, &data, &llm.model, &prompt);
+    summarize_figure_bytes_cached(&key, &data, guess_mime(image_path), context, chart_to_table, llm)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -284,5 +489,82 @@ mod tests {
         assert_eq!(guess_mime(Path::new("x/page_1_img_1.png")), "image/png");
         assert_eq!(guess_mime(Path::new("x/a.JPEG")), "image/jpeg");
         assert_eq!(guess_mime(Path::new("x/noext")), "image/png");
+    }
+
+    #[test]
+    fn figure_prompt_is_heading_free_and_toggles_chart_to_table() {
+        let with_table = build_figure_prompt(Some("Section: Results\nCaption: Fig 1"), true);
+        assert!(
+            !with_table.contains("### 1."),
+            "old numbered headings removed"
+        );
+        assert!(with_table.contains("**Visual:**"));
+        assert!(with_table.contains("**Summary:**"));
+        assert!(with_table.contains("**Search Terms:**"));
+        assert!(with_table.contains("Section: Results"));
+        assert!(
+            with_table.contains("GFM Markdown table") || with_table.contains("Markdown table")
+        );
+        assert!(with_table.contains('~'));
+
+        let no_table = build_figure_prompt(None, false);
+        assert!(!no_table.contains("<context>"));
+        assert!(!no_table.contains("prefix visually estimated"));
+    }
+
+    #[test]
+    fn table_repair_prompt_truncates_multibyte_local_table_safely() {
+        let huge = "€".repeat(5_000); // 15,000 bytes, 3 bytes per char
+        let prompt = build_table_repair_prompt(&huge, Some("Caption: Table 2"));
+        assert!(prompt.contains("Caption: Table 2"));
+        assert!(prompt.contains("<local_extraction>"));
+        assert!(
+            truncate_utf8_bytes(&huge, MAX_LOCAL_TABLE_PROMPT_BYTES).len()
+                <= MAX_LOCAL_TABLE_PROMPT_BYTES
+        );
+    }
+
+    #[test]
+    fn cache_key_for_isolates_task_context_and_drops_legacy_hit() {
+        let k_fig = cache_key_for("figure_v2", b"img", "m1", "p1");
+        let k_no_tbl = cache_key_for("figure_v2_no_table", b"img", "m1", "p1");
+        let k_ctx = cache_key_for("figure_v2", b"img", "m1", "p1+ctx");
+        let k_tbl = cache_key_for("table_repair_v1", b"img", "m1", "p1");
+        assert_eq!(k_fig.len(), 64);
+        assert_ne!(k_fig, k_no_tbl);
+        assert_ne!(k_fig, k_ctx);
+        assert_ne!(k_fig, k_tbl);
+
+        let dir = std::env::temp_dir().join(format!("gs_sum_noleg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let legacy = hex(&Sha256::digest(b"img"));
+        std::fs::write(dir.join(format!("{legacy}.md")), "### 1. Old Summary")
+            .expect("write legacy");
+        assert_eq!(
+            cached_summary_in(&dir, &k_fig),
+            None,
+            "must not fall back to legacy bytes-only key"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_repaired_table_accepts_valid_and_rejects_truncated_or_non_table() {
+        let local = "| Item | 2023 | 2024 |\n| --- | --- | --- |\n| Alpha Revenue | 100.0 | 125.0 |\n| Beta Operating Cost | 40.0 | 45.0 |";
+        let good = "| Item | 2023 | 2024 |\n| --- | --- | --- |\n| Alpha Revenue | 100.0 | 125.0 |\n| Beta Operating Cost | 40.0 | 45.0 |";
+        let (spanned, md) = validate_repaired_table(good, local).expect("valid repair");
+        assert_eq!((spanned.num_rows, spanned.num_cols), (3, 3));
+        assert!(md.contains("Alpha Revenue"));
+
+        assert!(validate_repaired_table("Here is a description without pipes.", local).is_err());
+        let truncated = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+        assert!(
+            validate_repaired_table(truncated, local).is_err(),
+            ">75% char loss must be rejected"
+        );
+
+        let local_html = "<table><thead><tr><th colspan=\"2\">2024 Results</th></tr></thead><tbody><tr><td>Revenue</td><td>100</td></tr></tbody></table>";
+        let repaired_flat = "| 2024 Results - Metric | 2024 Results - Value |\n| --- | --- |\n| Revenue | 100 |";
+        assert!(validate_repaired_table(repaired_flat, local_html).is_ok());
     }
 }

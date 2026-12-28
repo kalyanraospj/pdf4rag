@@ -889,6 +889,7 @@ fn page_fallback_from_image(
         page_width,
         page_height,
         image_summary,
+        true,
         crop_and_save,
     ) {
         Ok(fb) => FallbackOutcome::Transcribed(fb.markdown, fb.summaries_count),

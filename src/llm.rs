@@ -644,6 +644,7 @@ pub(crate) fn call_vision_fallback<F>(
     page_width: f64,
     page_height: f64,
     image_summary: bool,
+    chart_to_table: bool,
     mut crop_and_save: F,
 ) -> Result<FallbackResult, String>
 where
@@ -687,7 +688,12 @@ where
         let fig_summary = if !image_summary {
             "<!-- Image summarization disabled -->".to_string()
         } else {
-            match crate::summarizer::summarize_image_cached(&fig_path, llm) {
+            match crate::summarizer::summarize_image_cached_with(
+                &fig_path,
+                None,
+                chart_to_table,
+                llm,
+            ) {
                 Ok((s, _hit)) => {
                     summaries_count += 1;
                     s
