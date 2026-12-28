@@ -378,6 +378,7 @@ pub fn parse_gfm_table(raw: &str) -> Option<crate::tables::SpannedTable> {
         rows.push(header);
 
         let mut has_data_content = false;
+        let mut overflowed = false;
         for &line in &lines[i + 2..] {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with("```") {
@@ -386,6 +387,13 @@ pub fn parse_gfm_table(raw: &str) -> Option<crate::tables::SpannedTable> {
             let Some(mut row) = split_gfm_row(line) else {
                 break;
             };
+            while row.len() > num_cols && row.last().is_some_and(String::is_empty) {
+                row.pop();
+            }
+            if row.len() > num_cols {
+                overflowed = true;
+                break;
+            }
             row.resize(num_cols, String::new());
             if row.iter().any(|c| !c.is_empty()) {
                 has_data_content = true;
@@ -393,7 +401,7 @@ pub fn parse_gfm_table(raw: &str) -> Option<crate::tables::SpannedTable> {
             }
         }
 
-        if rows.len() < 2 || !has_data_content {
+        if overflowed || rows.len() < 2 || !has_data_content {
             continue;
         }
 
@@ -719,5 +727,19 @@ mod tests {
         ] {
             assert!(parse_gfm_table(bad).is_none(), "must reject: {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_gfm_table_rejects_extra_non_empty_columns_but_trims_empty_trailing() {
+        let trailing_empty = "| A | B |\n| --- | --- |\n| 1 | 2 |  |\n";
+        let ok = parse_gfm_table(trailing_empty).expect("trailing empty cell allowed");
+        assert_eq!((ok.num_rows, ok.num_cols), (2, 2));
+        assert_eq!(ok.grid_text[1][1].as_deref(), Some("2"));
+
+        let dropped_data = "| A | B |\n| --- | --- |\n| 1 | 2 | EXTRA_VALUE |\n";
+        assert!(
+            parse_gfm_table(dropped_data).is_none(),
+            "over-long row with non-empty extra cells must be rejected rather than silently truncated"
+        );
     }
 }

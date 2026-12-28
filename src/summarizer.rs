@@ -3,7 +3,7 @@
 //! bytes, model id, and full prompt/context payload; writes are atomic
 //! (temp file + rename).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,7 +148,8 @@ pub fn cache_dir() -> &'static Path {
 
 /// Guess a mime type from the file extension (png default), matching Python's
 /// mimetypes.guess_type usage.
-pub(crate) fn guess_mime(path: &Path) -> &'static str {
+#[cfg(test)]
+fn guess_mime(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -226,7 +227,7 @@ pub fn lookup_cached(key: &str, image_bytes: &[u8]) -> Option<String> {
 /// ignoring HTML markup tags, pipe delimiters, GFM separator rules, and whitespace.
 fn local_table_content_chars(local_table_text: &str) -> usize {
     let trimmed = local_table_text.trim_start();
-    if trimmed.starts_with('<') {
+    if trimmed.to_ascii_lowercase().starts_with("<table") {
         let mut count = 0usize;
         let mut in_tag = false;
         for ch in trimmed.chars() {
@@ -332,45 +333,70 @@ pub(crate) fn summarize_figure_bytes_cached(
     Ok((summary, false))
 }
 
+/// Validate-before-publish table-to-table cache helper, parameterized on cache
+/// directory and fetch closure so cache-poisoning prevention is unit-testable.
+fn repair_table_with_in<F>(
+    dir: &Path,
+    key: &str,
+    local_table_text: &str,
+    fetch: F,
+) -> Result<((crate::tables::SpannedTable, String), bool), String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    if let Some(cached) = cached_summary_in(dir, key) {
+        let valid = validate_repaired_table(&cached, local_table_text)?;
+        return Ok((valid, true));
+    }
+    let raw = fetch()?;
+    let (spanned, canonical_md) = validate_repaired_table(&raw, local_table_text)?;
+    publish_in(dir, key, &canonical_md);
+    Ok(((spanned, canonical_md), false))
+}
+
 /// Repair a cropped table image with local extraction context under an
-/// already-computed cache key. Returns `(raw_llm_reply, was_cache_hit)`.
+/// already-computed cache key, validating the GFM output before publishing it
+/// to the disk cache so invalid/truncated replies never poison future runs.
 ///
 /// # Errors
 ///
-/// When the repair is not cached and the LLM call fails.
+/// When the LLM call fails or the returned text fails [`validate_repaired_table`].
 pub(crate) fn repair_table_bytes_cached(
     key: &str,
     image_bytes: &[u8],
     local_table: &str,
+    local_table_text: &str,
     context: Option<&str>,
     llm: &LlmConfig,
-) -> Result<(String, bool)> {
-    if let Some(cached) = cached_summary(key) {
-        return Ok((cached, true));
-    }
+) -> Result<((crate::tables::SpannedTable, String), bool), String> {
     let prompt = build_table_repair_prompt(local_table, context);
-    let raw = crate::llm::generate_content(
-        llm,
-        &prompt,
-        Some((image_bytes, "image/png")),
-        /* response_json = */ false,
-        /* temperature = */ 0.1,
-    )?;
-    publish(key, &raw);
-    Ok((raw, false))
+    repair_table_with_in(cache_dir(), key, local_table_text, || {
+        crate::llm::generate_content(
+            llm,
+            &prompt,
+            Some((image_bytes, "image/png")),
+            /* response_json = */ false,
+            /* temperature = */ 0.1,
+        )
+        .map_err(|e| e.to_string())
+    })
 }
 
-/// Write `summary` into the cache under `key`, atomically and best-effort.
+/// Write `summary` into the default cache dir under `key`, atomically and best-effort.
+fn publish(key: &str, summary: &str) {
+    publish_in(cache_dir(), key, summary);
+}
+
+/// Write `summary` into `dir` under `key`, atomically and best-effort.
 ///
 /// Best-effort is the point: by the time this runs the LLM call has been made
 /// and billed, so a failure to persist must not turn a good summary into
 /// `<!-- Image summarization failed -->` -- which is exactly what propagating the
 /// write error used to do, most easily on a full disk.
-fn publish(key: &str, summary: &str) {
+fn publish_in(dir: &Path, key: &str, summary: &str) {
     // A temp name unique per process AND per call: two threads can summarize
     // identical bytes concurrently.
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = cache_dir();
     let tmp = dir.join(format!(
         "{key}.{}.{}.tmp",
         std::process::id(),
@@ -387,30 +413,6 @@ fn publish(key: &str, summary: &str) {
         eprintln!("[!] summary cache publish failed for {key}: {e}");
         std::fs::remove_file(&tmp).ok();
     }
-}
-
-/// Content-addressed summary for an image on disk with explicit context and
-/// `chart_to_table` toggle. Returns `(summary, was_cache_hit)`.
-///
-/// # Errors
-///
-/// When the image cannot be read, or when the summary call fails.
-pub(crate) fn summarize_image_cached_with(
-    image_path: &Path,
-    context: Option<&str>,
-    chart_to_table: bool,
-    llm: &LlmConfig,
-) -> Result<(String, bool)> {
-    let data = std::fs::read(image_path)
-        .with_context(|| format!("reading image {}", image_path.display()))?;
-    let tag = if chart_to_table {
-        FIGURE_CACHE_TAG
-    } else {
-        FIGURE_NO_TABLE_CACHE_TAG
-    };
-    let prompt = build_figure_prompt(context, chart_to_table);
-    let key = cache_key_for(tag, &data, &llm.model, &prompt);
-    summarize_figure_bytes_cached(&key, &data, guess_mime(image_path), context, chart_to_table, llm)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -555,5 +557,56 @@ mod tests {
         let local_html = "<table><thead><tr><th colspan=\"2\">2024 Results</th></tr></thead><tbody><tr><td>Revenue</td><td>100</td></tr></tbody></table>";
         let repaired_flat = "| 2024 Results - Metric | 2024 Results - Value |\n| --- | --- |\n| Revenue | 100 |";
         assert!(validate_repaired_table(repaired_flat, local_html).is_ok());
+    }
+
+    #[test]
+    fn validate_repaired_table_keeps_truncation_guard_on_lt_prefixed_plain_cell() {
+        let local_plain =
+            "<0.001 | Placebo Control Arm | 120.5 mg | <0.05 | Active Treatment Arm | 118.0 mg";
+        let truncated = "| P | V |\n| --- | --- |\n| <0.001 | 1 |";
+        assert!(
+            validate_repaired_table(truncated, local_plain).is_err(),
+            "leading '<' in plain cell text (e.g. '<0.001') must not trigger HTML tag stripping"
+        );
+    }
+
+    #[test]
+    fn repair_table_does_not_poison_cache_on_invalid_or_truncated_reply() {
+        let dir = std::env::temp_dir().join(format!(
+            "gs_tbl_poison_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let local = "Item | 2023 | 2024\nAlpha Revenue | 100.0 | 125.0\nBeta Operating Cost | 40.0 | 45.0";
+        let key = "test_poison_key";
+
+        // First call returns invalid non-table prose -> must error AND NOT write to cache
+        let err = repair_table_with_in(&dir, key, local, || Ok("Not a table at all.".to_string()));
+        assert!(err.is_err());
+        assert_eq!(
+            cached_summary_in(&dir, key),
+            None,
+            "invalid table reply must never be persisted to disk cache"
+        );
+
+        // Second call returns valid GFM -> succeeds and caches canonical GFM
+        let good = "| Item | 2023 | 2024 |\n| --- | --- | --- |\n| Alpha Revenue | 100.0 | 125.0 |\n| Beta Operating Cost | 40.0 | 45.0 |";
+        let ((spanned, md), hit1) =
+            repair_table_with_in(&dir, key, local, || Ok(good.to_string())).expect("valid");
+        assert!(!hit1);
+        assert_eq!(spanned.num_rows, 3);
+        assert!(md.contains("Alpha Revenue"));
+        assert!(cached_summary_in(&dir, key).is_some());
+
+        // Third call hits disk cache without calling closure
+        let ((_, md2), hit2) =
+            repair_table_with_in(&dir, key, local, || panic!("should hit cache")).expect("cached");
+        assert!(hit2);
+        assert_eq!(md2, md);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

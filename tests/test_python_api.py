@@ -8,8 +8,19 @@ are required. Run after installing the wheel:
 
 from __future__ import annotations
 
+import atexit
 import json
+import os
+import shutil
+import tempfile
 from pathlib import Path
+
+# Isolate Rust's OnceLock-backed `IMG_SUMMARY_CACHE_DIR` before any pdf4rag
+# call runs in this pytest process so mock LLM tests never pollute the host
+# user's `~/.cache/pdf4rag/image_summaries`.
+_TEST_CACHE_DIR = tempfile.mkdtemp(prefix="pdf4rag-pytest-cache-")
+os.environ["IMG_SUMMARY_CACHE_DIR"] = _TEST_CACHE_DIR
+atexit.register(shutil.rmtree, _TEST_CACHE_DIR, True)
 
 import pytest
 from reportlab.lib.pagesizes import letter
@@ -577,6 +588,7 @@ def test_llm_chart_to_table_and_hybrid_table_repair_end_to_end(
         assert res_fb.tables_repaired == 0
         assert "Enterprise" in res_fb.markdown
         assert "\x00" not in res_fb.markdown
+        assert list(Path(_TEST_CACHE_DIR).glob("*.md")), "cache writes must land in isolated test cache dir"
     finally:
         server.shutdown()
         server.server_close()

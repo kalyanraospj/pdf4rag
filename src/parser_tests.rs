@@ -716,3 +716,34 @@ fn parse_options_default_enables_auto_table_repair_and_chart_to_table() {
     assert_eq!(opts.table_repair, TableRepairMode::Auto);
     assert!(opts.chart_to_table);
 }
+
+#[test]
+fn reusable_full_page_bitmap_rejects_clipped_render() {
+    let mut local = crate::page::LocalParse {
+        markdown: String::new(),
+        pending_summaries: Vec::new(),
+        pending_table_repairs: Vec::new(),
+        local_text_len: 0,
+        num_tables: 1,
+        num_images: 0,
+        num_figures: 0,
+        image_count: 0,
+        page_bitmap: Some(image::DynamicImage::new_rgba8(10, 10)),
+        page_bitmap_clipped: true,
+        blocks: Vec::new(),
+        heading_styles: Vec::new(),
+        page_width: 612.0,
+        page_height: 792.0,
+    };
+    assert!(
+        take_full_page_bitmap(&mut local).is_none(),
+        "clipped render must NOT be reused for full-page scanned OCR"
+    );
+
+    local.page_bitmap = Some(image::DynamicImage::new_rgba8(10, 10));
+    local.page_bitmap_clipped = false;
+    assert!(
+        take_full_page_bitmap(&mut local).is_some(),
+        "unclipped full-page render should be reused"
+    );
+}

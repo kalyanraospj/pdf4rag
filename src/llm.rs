@@ -619,12 +619,41 @@ pub struct FallbackResult {
     pub summaries_count: usize,
 }
 
+/// Splice a scanned-page fallback figure summary into `markdown`. When
+/// `write_files` is `true`, keeps/normalizes the Markdown image link pointing
+/// at `extracted_assets/{fig_filename}`; when `write_files` is `false`, omits
+/// the image link so no broken relative paths appear.
+fn splice_fallback_figure(
+    mut markdown: String,
+    page_num: usize,
+    orig_counter: u32,
+    safe_counter: u32,
+    fig_filename: &str,
+    fig_summary: &str,
+    write_files: bool,
+) -> String {
+    let orig_placeholder = format!(
+        "![Extracted Asset from Page {page_num}](extracted_assets/page_{page_num}_gemini_img_{orig_counter}.png)"
+    );
+    let replacement = if write_files {
+        let final_placeholder =
+            format!("![Extracted Asset from Page {page_num}](extracted_assets/{fig_filename})");
+        format!("{final_placeholder}\n\n{fig_summary}")
+    } else {
+        fig_summary.to_string()
+    };
+    if safe_counter == orig_counter && markdown.contains(&orig_placeholder) {
+        markdown = markdown.replacen(&orig_placeholder, &replacement, 1);
+    } else {
+        markdown.push_str(&format!("\n\n{replacement}"));
+    }
+    markdown
+}
+
 /// Run the LLM OCR fallback over a rendered page. `page_png` is the
-/// already-rendered page image bytes. Crops each returned figure from the page
-/// image and summarizes it. Port of `call_gemini_vision_fallback`.
-///
-/// `crop_and_save`: callback that crops a normalized figure rect from the page
-/// and writes it, returning the saved path (keeps this module engine-agnostic).
+/// already-rendered page image bytes. Crops each returned figure to PNG bytes
+/// via `crop_png`, persists to `assets_dir` only when `write_files` is `true`,
+/// and summarizes it in memory.
 ///
 /// # Errors
 ///
@@ -645,10 +674,11 @@ pub(crate) fn call_vision_fallback<F>(
     page_height: f64,
     image_summary: bool,
     chart_to_table: bool,
-    mut crop_and_save: F,
+    write_files: bool,
+    mut crop_png: F,
 ) -> Result<FallbackResult, String>
 where
-    F: FnMut(BBoxNorm, &Path) -> Result<()>,
+    F: FnMut(BBoxNorm) -> Result<Vec<u8>>,
 {
     let mut summaries_count = 0usize;
     let prompt = build_fallback_prompt(page_num, page_width, page_height);
@@ -671,25 +701,46 @@ where
             next_free
         };
         let fig_filename = format!("page_{page_num}_gemini_img_{safe_counter}.png");
-        let fig_path = assets_dir.join(&fig_filename);
         let norm = BBoxNorm {
             left: fig.left,
             top: fig.top,
             right: fig.right,
             bottom: fig.bottom,
         };
-        if let Err(e) = crop_and_save(norm, &fig_path) {
-            markdown.push_str(&format!(
-                "\n\n<!-- Failed to crop LLM layout-determined visual asset: {e} -->"
-            ));
-            continue;
+        let png_bytes = match crop_png(norm) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                markdown.push_str(&format!(
+                    "\n\n<!-- Failed to crop LLM layout-determined visual asset: {e} -->"
+                ));
+                continue;
+            }
+        };
+        if write_files {
+            if let Err(e) = std::fs::create_dir_all(assets_dir)
+                .and_then(|()| std::fs::write(assets_dir.join(&fig_filename), &png_bytes))
+            {
+                markdown.push_str(&format!(
+                    "\n\n<!-- Failed to crop LLM layout-determined visual asset: {e} -->"
+                ));
+                continue;
+            }
         }
 
         let fig_summary = if !image_summary {
             "<!-- Image summarization disabled -->".to_string()
         } else {
-            match crate::summarizer::summarize_image_cached_with(
-                &fig_path,
+            let tag = if chart_to_table {
+                crate::summarizer::FIGURE_CACHE_TAG
+            } else {
+                crate::summarizer::FIGURE_NO_TABLE_CACHE_TAG
+            };
+            let fig_prompt = crate::summarizer::build_figure_prompt(None, chart_to_table);
+            let key = crate::summarizer::cache_key_for(tag, &png_bytes, &llm.model, &fig_prompt);
+            match crate::summarizer::summarize_figure_bytes_cached(
+                &key,
+                &png_bytes,
+                "image/png",
                 None,
                 chart_to_table,
                 llm,
@@ -702,23 +753,15 @@ where
             }
         };
 
-        // Insert the summary after the matching placeholder (once), using
-        // `safe_counter` so deduplicated PNGs are always referenced cleanly.
-        let orig_placeholder = format!(
-            "![Extracted Asset from Page {}](extracted_assets/page_{}_gemini_img_{}.png)",
-            page_num, page_num, fig.counter
+        markdown = splice_fallback_figure(
+            markdown,
+            page_num,
+            fig.counter,
+            safe_counter,
+            &fig_filename,
+            &fig_summary,
+            write_files,
         );
-        let final_placeholder =
-            format!("![Extracted Asset from Page {page_num}](extracted_assets/{fig_filename})");
-        if safe_counter == fig.counter && markdown.contains(&orig_placeholder) {
-            markdown = markdown.replacen(
-                &orig_placeholder,
-                &format!("{final_placeholder}\n\n{fig_summary}"),
-                1,
-            );
-        } else {
-            markdown.push_str(&format!("\n\n{final_placeholder}\n\n{fig_summary}"));
-        }
     }
 
     Ok(FallbackResult {
@@ -1127,5 +1170,36 @@ mod tests {
         let out = generate_content(&cfg, "hi", None, false, 0.0).expect("stub reply");
         assert_eq!(out, "hello from stub");
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn splice_fallback_figure_in_memory_omits_image_link() {
+        let md = "Intro.\n\n![Extracted Asset from Page 1](extracted_assets/page_1_gemini_img_1.png)\n\nOutro.";
+        let out = splice_fallback_figure(
+            md.to_string(),
+            1,
+            1,
+            1,
+            "page_1_gemini_img_1.png",
+            "**Visual:** Chart — Revenue",
+            false,
+        );
+        assert!(out.contains("**Visual:** Chart — Revenue"));
+        assert!(
+            !out.contains("extracted_assets/"),
+            "write_files=false must not emit broken extracted_assets links: {out}"
+        );
+
+        let out_disk = splice_fallback_figure(
+            md.to_string(),
+            1,
+            1,
+            1,
+            "page_1_gemini_img_1.png",
+            "**Visual:** Chart — Revenue",
+            true,
+        );
+        assert!(out_disk.contains("extracted_assets/page_1_gemini_img_1.png"));
+        assert!(out_disk.contains("**Visual:** Chart — Revenue"));
     }
 }

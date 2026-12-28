@@ -391,6 +391,7 @@ fn process_loaded_range(
                             assets_dir,
                             opts.image_summary,
                             opts.chart_to_table,
+                            opts.write_files,
                         ))
                         .is_err()
                     {
@@ -539,19 +540,19 @@ fn process_loaded_range(
                 )
             };
 
+            let pending_table_repairs = std::mem::take(&mut local.pending_table_repairs);
             let (table_fallbacks, table_repairs) = if scanned {
                 // Scanned pages are transcribed wholesale by Vision OCR, so
                 // skip paid table-repair calls while keeping local fallbacks in
                 // case OCR fails.
-                let fallbacks = local
-                    .pending_table_repairs
+                let fallbacks = pending_table_repairs
                     .into_iter()
                     .map(|p| (p.token, (p.local_markdown, p.local_table)))
                     .collect();
                 (fallbacks, HashMap::new())
             } else {
                 dispatch_table_repairs(
-                    local.pending_table_repairs,
+                    pending_table_repairs,
                     draft_idx,
                     page_num,
                     opts,
@@ -570,8 +571,10 @@ fn process_loaded_range(
                 draft.table_repairs = table_repairs;
                 draft.awaiting_fallback = true;
                 draft.include_blocks = opts.include_blocks;
-                // The figure walk already rendered this page; reuse that bitmap.
-                let rendered = match local.page_bitmap.take() {
+                // Reuse the local bitmap only when it was rasterized unclipped
+                // across the entire page; a clipped render leaves text outside
+                // figure/table boxes blank white and would blind Vision OCR.
+                let rendered = match take_full_page_bitmap(&mut local) {
                     Some(bitmap) => Ok(bitmap),
                     None => render_page_image(&page, opts.resolution),
                 };
@@ -660,6 +663,17 @@ fn process_loaded_range(
     drafts.into_iter().map(finalize).collect()
 }
 
+/// Return `local.page_bitmap` for full-page Vision OCR only when it was
+/// rendered unclipped across the full page.
+fn take_full_page_bitmap(local: &mut crate::page::LocalParse) -> Option<DynamicImage> {
+    if local.page_bitmap_clipped {
+        local.page_bitmap = None;
+        None
+    } else {
+        local.page_bitmap.take()
+    }
+}
+
 /// Run one network-bound job. Called on an LLM worker thread, so it must not
 /// touch PDFium.
 fn run_job(
@@ -668,6 +682,7 @@ fn run_job(
     assets_dir: &Path,
     image_summary: bool,
     chart_to_table: bool,
+    write_files: bool,
 ) -> Done {
     match job {
         Job::Figure {
@@ -702,13 +717,11 @@ fn run_job(
                 &key,
                 &bytes,
                 &local_markdown,
+                &local_table_text,
                 context.as_deref(),
                 llm,
             )
-            .map_err(|e| e.to_string())
-            .and_then(|(raw, _)| {
-                crate::summarizer::validate_repaired_table(&raw, &local_table_text)
-            });
+            .map(|(repaired, _hit)| repaired);
             Done::TableRepair {
                 key,
                 page_num,
@@ -732,6 +745,7 @@ fn run_job(
                 page_h,
                 image_summary,
                 chart_to_table,
+                write_files,
             );
             Done::Fallback {
                 draft_idx,
@@ -1118,6 +1132,7 @@ fn page_fallback_from_image(
     page_height: f64,
     image_summary: bool,
     chart_to_table: bool,
+    write_files: bool,
 ) -> FallbackOutcome {
     use image::ImageEncoder;
     // Encode full page PNG for the LLM.
@@ -1136,8 +1151,8 @@ fn page_fallback_from_image(
     let img_w = page_img.width();
     let img_h = page_img.height();
 
-    let crop_and_save = |norm: BBoxNorm, out: &Path| -> Result<()> {
-        // Convert normalized coords to pixel crop of the rendered page.
+    let crop_png = |norm: BBoxNorm| -> Result<Vec<u8>> {
+        // Convert normalized coords to pixel crop of the rendered page and encode in memory.
         let x0 = (norm.left.clamp(0.0, 1.0) * img_w as f64).round() as u32;
         let y0 = (norm.top.clamp(0.0, 1.0) * img_h as f64).round() as u32;
         let x1 = (norm.right.clamp(0.0, 1.0) * img_w as f64).round() as u32;
@@ -1147,8 +1162,17 @@ fn page_fallback_from_image(
         let cw = x1.saturating_sub(x0).max(1).min(img_w - cx);
         let ch = y1.saturating_sub(y0).max(1).min(img_h - cy);
         let cropped = page_img.crop_imm(cx, cy, cw, ch);
-        cropped.save(out).context("save cropped figure")?;
-        Ok(())
+        let rgba = cropped.to_rgba8();
+        let mut buf = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut buf)
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .context("encode cropped figure png")?;
+        Ok(buf)
     };
 
     match call_vision_fallback(
@@ -1160,7 +1184,8 @@ fn page_fallback_from_image(
         page_height,
         image_summary,
         chart_to_table,
-        crop_and_save,
+        write_files,
+        crop_png,
     ) {
         Ok(fb) => FallbackOutcome::Transcribed(fb.markdown, fb.summaries_count),
         Err(e) => FallbackOutcome::LlmFailed(e),

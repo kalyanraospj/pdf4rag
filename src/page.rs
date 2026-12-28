@@ -358,10 +358,12 @@ pub struct LocalParse {
     pub num_figures: usize,
     /// Figures actually cropped and saved.
     pub image_count: usize,
-    /// The full-page render, present when the walk needed one to crop figures.
-    /// Handed to the caller so a scanned-page OCR fallback reuses it instead of
-    /// rendering the same page a second time.
+    /// The full-page render, present when the walk needed one to crop figures or tables.
+    /// Handed to the caller so a scanned-page OCR fallback can reuse it when unclipped.
     pub page_bitmap: Option<DynamicImage>,
+    /// True when `page_bitmap` was rasterized with a sub-page clip rect (leaving
+    /// areas outside `render_boxes` blank white, unsuitable for full-page OCR).
+    pub page_bitmap_clipped: bool,
     /// Structured blocks extracted in reading order.
     pub blocks: Vec<DocumentBlock>,
     /// Compact heading metadata in reading order for orchestrator normalization.
@@ -2097,8 +2099,14 @@ fn last_heading_in_text(text: &str, blocks: &[DocumentBlock]) -> Option<String> 
 
 /// Lazily render `page` at `scale`, clipping to `render_boxes` unless the
 /// document carries an AcroForm (where clipped rendering skips form fields).
+/// Sets `*clipped = true` whenever a sub-page clip rect is applied.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit render geometry and output flags keep the helper pure and local"
+)]
 fn render_page_once<'a>(
     bitmap_slot: &'a mut Option<DynamicImage>,
+    clipped_slot: &mut bool,
     page: &PdfPage,
     scale: f32,
     render_boxes: &[BBox],
@@ -2118,6 +2126,7 @@ fn render_page_once<'a>(
     } else {
         render_clip(render_boxes, page_width, page_height, scale)
     };
+    let is_clipped = clip.is_some();
     let cfg = match clip {
         Some((l, t, r, b)) => cfg.clip(l, t, r, b),
         None => cfg,
@@ -2127,7 +2136,10 @@ fn render_page_once<'a>(
     // stops PDFium *painting* outside the content, but the crop's background
     // is the cleared colour. The fill is load-bearing.
     match page.render_with_config(&cfg) {
-        Ok(bmp) => Ok(bitmap_slot.insert(bmp.as_image())),
+        Ok(bmp) => {
+            *clipped_slot = is_clipped;
+            Ok(bitmap_slot.insert(bmp.as_image()))
+        }
         Err(e) => Err(format!("{e:?}")),
     }
 }
@@ -2239,6 +2251,7 @@ pub(crate) fn parse_page_local(
 
     // Pre-render the page lazily on first crop (figure or repaired table).
     let mut page_bitmap: Option<DynamicImage> = None;
+    let mut page_bitmap_clipped = false;
     let requested_scale = opts.resolution as f32 / crate::pdf::PDF_POINTS_PER_INCH as f32;
     let scale = effective_render_scale(page_width, page_height, requested_scale);
 
@@ -2319,6 +2332,7 @@ pub(crate) fn parse_page_local(
                     let padded_bbox = pad_and_clip_bbox(meta_bbox, 5.0, page_width, page_height);
                     let crop_res = render_page_once(
                         &mut page_bitmap,
+                        &mut page_bitmap_clipped,
                         page,
                         scale,
                         &render_boxes,
@@ -2400,6 +2414,7 @@ pub(crate) fn parse_page_local(
 
                 let img = match render_page_once(
                     &mut page_bitmap,
+                    &mut page_bitmap_clipped,
                     page,
                     scale,
                     &render_boxes,
@@ -2496,6 +2511,7 @@ pub(crate) fn parse_page_local(
         num_figures,
         image_count,
         page_bitmap,
+        page_bitmap_clipped,
         blocks: doc_blocks,
         heading_styles,
         page_width,
