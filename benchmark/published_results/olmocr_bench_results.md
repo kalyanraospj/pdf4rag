@@ -8,19 +8,19 @@
 
 | Engine | License | Speed (p/s) | Multi-Column Order | Tables | Headers/Footers | Long Tiny Text | **Digital Overall** |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **pdf4rag (PyO3, w=1)** | MIT | 152.5 | 60.4% | 65.2% | 30.3% | 79.8% | **62.7%** (343/547) |
-| **pdf-inspector (PyO3)** | MIT | 368.6 | 50.9% | 54.3% | 48.5% | 15.2% | **39.9%** (218/547) |
-| **PyMuPDF4LLM** | AGPL-3.0 | 2.7 | 64.2% | 61.6% | 35.4% | 36.5% | **49.2%** (269/547) |
-| **pdfplumber** | MIT | 18.9 | 4.7% | 31.7% | 37.4% | 18.0% | **23.0%** (126/547) |
+| **pdf4rag (PyO3, w=1)** | MIT | 147.6 | 60.4% | 65.2% | 30.3% | 78.7% | **62.3%** (341/547) |
+| **pdf-inspector (PyO3)** | MIT | 365.0 | 50.9% | 54.3% | 48.5% | 15.2% | **39.9%** (218/547) |
+| **PyMuPDF4LLM** | AGPL-3.0 | 2.8 | 64.2% | 61.6% | 35.4% | 36.5% | **49.2%** (269/547) |
+| **pdfplumber** | MIT | 19.2 | 4.7% | 31.7% | 37.4% | 18.0% | **23.0%** (126/547) |
 
 ## All Downloaded PDFs Scorecard (Including Image-Only Scanned Pages, Offline `--no-llm`)
 
 | Engine | License | Speed (p/s) | Multi-Column Order | Tables | Headers/Footers | Long Tiny Text | **All Overall** |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **pdf4rag (PyO3, w=1)** | MIT | 152.5 | 55.7% | 58.5% | 30.0% | 71.4% | **57.5%** (343/597) |
-| **pdf-inspector (PyO3)** | MIT | 368.6 | 47.0% | 48.6% | 48.0% | 13.6% | **36.5%** (218/597) |
-| **PyMuPDF4LLM** | AGPL-3.0 | 2.7 | 59.1% | 55.2% | 35.0% | 32.7% | **45.1%** (269/597) |
-| **pdfplumber** | MIT | 18.9 | 4.3% | 28.4% | 37.0% | 16.1% | **21.1%** (126/597) |
+| **pdf4rag (PyO3, w=1)** | MIT | 147.6 | 55.7% | 58.5% | 30.0% | 70.4% | **57.1%** (341/597) |
+| **pdf-inspector (PyO3)** | MIT | 365.0 | 47.0% | 48.6% | 48.0% | 13.6% | **36.5%** (218/597) |
+| **PyMuPDF4LLM** | AGPL-3.0 | 2.8 | 59.1% | 55.2% | 35.0% | 32.7% | **45.1%** (269/597) |
+| **pdfplumber** | MIT | 19.2 | 4.3% | 28.4% | 37.0% | 16.1% | **21.1%** (126/597) |
 
 ### Category Breakdown (Digital vs. Scanned PDFs in Sample)
 

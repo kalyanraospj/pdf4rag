@@ -7,6 +7,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-29
+
+### Added
+
+- **Hybrid Vision LLM table repair & chart-to-table extraction (`src/llm.rs`, `src/markdown.rs`, `src/page.rs`, `src/parser.rs`, `src/python.rs`)**: added deterministic GFM table parsing and validation, unified single-call RAG figure+chart extraction (`chart_to_table=True` / `--no-chart-to-table`), heuristic hybrid table repair (`table_repair="off"|"auto"|"all"` / `--table-repair`), task-tagged SHA-256 summary caching, and `tables_repaired` reporting on `ParseResult`.
+- **Inline Markdown & HTML formatting (`src/pdf.rs`, `src/text.rs`, `src/page.rs`, `src/inline.rs`)**: detects italic font flags (`*italic*` / `***bold italic***`), vector-rule strikethrough (`~~strikeout~~`), and baseline-relative superscript/subscript (`<sup>` / `<sub>`) alongside contrasting bold emphasis.
+- **8-strategy RAG chunking guide & official ML+CPU leaderboard (`docs/`)**: added complete 8-strategy chunking reference and runnable examples on `/python/#chunking`, published the official `opendataloader-bench` evaluator comparison (`0.9075` overall at `816.7 p/s` on CPU), and unified all 7 documentation pages onto a single responsive stylesheet.
+
+### Fixed
+
+- **Table HTML sub-headers & inverted cell bounds (`src/markdown.rs`, `src/tables.rs`)**: promotes non-numeric sub-header rows beneath `colspan > 1` group headers into `<thead>` even without explicit `rowspan`, and safely handles inverted cell bounding boxes in `extract_spanned_table`.
+- **Refreshed benchmark artifacts (`benchmark/published_results/`, `benchmark/public_sample/`)**: re-ran and synced 200-PDF DP-Bench (Python & Rust), 10-PDF MIT verification sample, and Ai2 `olmOCR-bench` results on the v0.5.3 build (352 Rust unit tests).
+
 ## [0.5.2] - 2026-12-25
 
 ### Changed

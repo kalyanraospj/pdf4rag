@@ -33,11 +33,11 @@
 
 <table>
   <tr>
-    <td align="center"><strong>0.433 s / 1.255 s</strong><br /><sub>10k-page PDF (Rust <code>-w 4</code> / <code>-w 1</code>)</sub></td>
-    <td align="center"><strong>177.4 / 177.2 p/s</strong><br /><sub>200 real PDFs (PyO3 <code>w=4</code> / <code>w=1</code>)</sub></td>
-    <td align="center"><strong>93.0% / 86.7%</strong><br /><sub>Tier B Table TEDS / Heading MHS</sub></td>
-    <td align="center"><strong>45.6 MB / 59.6 MB</strong><br /><sub>Peak RSS (Rust <code>--plain</code> / PyO3)</sub></td>
-    <td align="center"><strong>100%</strong><br /><sub>Byte-deterministic (<code>--no-llm</code>)</sub></td>
+    <td align="center"><strong>0.9075</strong><br /><sub>Official <code>opendataloader-bench</code> (816.7 p/s CPU)</sub></td>
+    <td align="center"><strong>174.3 / 174.5 p/s</strong><br /><sub>200 real PDFs (PyO3 <code>w=4</code> / <code>w=1</code>)</sub></td>
+    <td align="center"><strong>93.0% / 86.7%</strong><br /><sub>200-PDF Table TEDS / Heading MHS</sub></td>
+    <td align="center"><strong>45.2 MB / 60.3 MB</strong><br /><sub>Peak RSS (Rust <code>--plain</code> / PyO3)</sub></td>
+    <td align="center"><strong>0.436 s</strong><br /><sub>10k-page PDF (Rust <code>-w 4</code>, 100% det.)</sub></td>
   </tr>
 </table>
 
@@ -183,8 +183,9 @@ from pdf4rag.integrations.vectordb import to_chroma_records, to_qdrant_points, t
 ## Benchmarks
 
 > **Auditable Open-Source Proof:**
+> - **Official `opendataloader-bench` (200 PDFs, ML & CPU):** Evaluated locally with unmodified upstream `evaluator.py` ([`opendataloader_official_eval.json`](benchmark/published_results/opendataloader_official_eval.json)) — **`0.9075` overall** (`0.9295` NID, `0.9155` TEDS, `0.8456` MHS, `0.0012 s/doc` / `816.7 p/s`) on CPU vs. `opendataloader-hybrid` (`0.9066`), `Nutrient` (`0.8851`), `Docling` (`0.8817`), `Marker` (`0.8608`), `MinerU` (`0.8311`), and `PyMuPDF4LLM` (`0.7316`).
 > - **Upstage DP-Bench (MIT):** A 10-PDF SHA-256-verified subset is committed in [`benchmark/public_sample/`](benchmark/public_sample/) ([RESULTS.md](benchmark/public_sample/RESULTS.md) · `python benchmark/verify_public_sample.py --compare`), and all **200-PDF raw per-document CSVs** for Python & Rust live in [`benchmark/published_results/`](benchmark/published_results/).
-> - **Ai2 `olmOCR-bench` (ODC-BY-1.0):** Evaluated across 120 real PDFs / 597 binary unit tests via [`benchmark/eval_olmocr.py`](benchmark/eval_olmocr.py) — `pdf4rag` leads digital PDFs at **62.7%** (152.5 p/s) vs. `PyMuPDF4LLM` **49.2%** (2.7 p/s), `pdf-inspector` **39.9%**, and `pdfplumber` **23.0%** ([full results](benchmark/published_results/olmocr_bench_results.md)).
+> - **Ai2 `olmOCR-bench` (ODC-BY-1.0):** Evaluated across 120 real PDFs / 597 binary unit tests via [`benchmark/eval_olmocr.py`](benchmark/eval_olmocr.py) — `pdf4rag` leads digital PDFs at **62.3%** (`147.6 p/s`) vs. `PyMuPDF4LLM` **49.2%** (`2.8 p/s`), `pdf-inspector` **39.9%**, and `pdfplumber` **23.0%** ([full results](benchmark/published_results/olmocr_bench_results.md)).
 
 Every number below is produced by [`benchmark/runner.py`](benchmark/runner.py) in isolated subprocesses with `--no-llm`. To keep comparisons strictly apples-to-apples, **Python (`pip`) packages are compared only against `pdf4rag` Python (PyO3)** and **native Rust crates are compared only against `pdf4rag` Rust (CLI)** — showing both **1-worker (`w=1` / `-w 1`)** single-core parity and **4-worker (`w=4` / `-w 4`)** scaling.
 
@@ -198,12 +199,12 @@ Every number below is produced by [`benchmark/runner.py`](benchmark/runner.py) i
 
 #### 1a. Real-World Public Corpus — Tier B: `opendataloader-bench` (200 PDFs)
 
-200 real-world PDFs (**42 table PDFs / 54 HTML tables**, **108 heading PDFs / 197 headings**). Even on a **single core (`w=1`)**, `pdf4rag` PyO3 is **77× faster in-process** than `PyMuPDF4LLM` (`177.2` vs `2.3 p/s`) and **1.9× faster** than `pdf-inspector` (`94.2 p/s`) while leading every quality metric.
+200 real-world PDFs (**42 table PDFs / 54 HTML tables**, **108 heading PDFs / 197 headings**). Even on a **single core (`w=1`)**, `pdf4rag` PyO3 is **76× faster in-process** than `PyMuPDF4LLM` (`174.5` vs `2.3 p/s`) and **1.9× faster** than `pdf-inspector` (`94.2 p/s`) while leading every quality metric.
 
 | Python Engine | Wall p/s | In-Proc p/s | Peak RSS | Text Sim | NID | WER ↓ | Table TEDS | Heading MHS | Determ. |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`pdf4rag` (PyO3, `w=4`)** | **24.5** | **177.4** | 59.7 MB | **94.6%** | **92.6%** | **11.4%** | **93.0%** | **86.7%** | **100%** |
-| **`pdf4rag` (PyO3, `w=1`)** | **24.5** | 177.2 | 59.6 MB | **94.6%** | **92.6%** | **11.4%** | **93.0%** | **86.7%** | **100%** |
+| **`pdf4rag` (PyO3, `w=4`)** | **25.2** | 174.3 | 60.3 MB | **94.6%** | **92.6%** | **11.5%** | **93.0%** | **86.7%** | **100%** |
+| **`pdf4rag` (PyO3, `w=1`)** | **25.2** | **174.5** | 60.2 MB | **94.6%** | **92.6%** | **11.5%** | **93.0%** | **86.7%** | **100%** |
 | `pdf-inspector` (PyO3) | 12.7 | 94.2 | 171.3 MB | 92.7% | 90.4% | 14.9% | 77.8% | 70.7% | **100%** |
 | `PyMuPDF4LLM` | 1.5 | 2.3 | 409.3 MB | 93.6% | 91.5% | 13.7% | 76.8% | 84.5% | 40% |
 | `pdfplumber` | 6.6 | 19.4 | 229.0 MB | 87.7% | 81.6% | 26.8% | 42.5% | N/A | **100%** |
@@ -217,12 +218,12 @@ Every number below is produced by [`benchmark/runner.py`](benchmark/runner.py) i
 
 #### 1b. Large-Scale Throughput — 10,000-Page Stress PDF (`11_stress_10000pages`, Python)
 
-10,000 headings and 3,333 tables in a single PDF. Single-core `pdf4rag` PyO3 (`w=1`) finishes in **1.309 s** (**2.7× faster** than `pdf-inspector`, **28.3× faster** than `pdfplumber` with **46.6× less RAM**); with `w=4` it finishes in **0.472 s** (**21,191 p/s**), while `PyMuPDF4LLM` times out past 300 s.
+10,000 headings and 3,333 tables in a single PDF. Single-core `pdf4rag` PyO3 (`w=1`) finishes in **1.367 s** (**2.6× faster** than `pdf-inspector`, **27.1× faster** than `pdfplumber` with **43.6× less RAM**); with `w=4` it finishes in **0.498 s** (**20,077 p/s**), while `PyMuPDF4LLM` times out past 300 s.
 
 | Python Engine | Wall (s) | Pages/s | Peak RSS (MB) | Char Sim | Chunk Order | Table TEDS | Heading MHS | Status |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`pdf4rag` (PyO3, `w=4`)** | **0.472** | **21,191.4** | 212.3 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
-| **`pdf4rag` (PyO3, `w=1`)** | 1.309 | 7,638.5 | 115.5 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
+| **`pdf4rag` (PyO3, `w=4`)** | **0.498** | **20,076.9** | 223.5 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
+| **`pdf4rag` (PyO3, `w=1`)** | 1.367 | 7,313.1 | 123.5 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
 | `pypdfium2` (raw) | 0.639 | 15,640.1 | **72.4** | 99.6% | 100.0% | N/A | N/A | OK |
 | `PyMuPDF` (raw) | 2.705 | 3,696.7 | 78.9 | 99.6% | 100.0% | N/A | N/A | OK |
 | `pdf-inspector` (PyO3) | 3.503 | 2,854.2 | 233.2 | 64.3% | 59.2% | 100.0% | 75.0% | OK |
@@ -238,14 +239,14 @@ Every number below is produced by [`benchmark/runner.py`](benchmark/runner.py) i
 
 #### 2a. Real-World Public Corpus — Tier B: `opendataloader-bench` (200 PDFs, Native Rust)
 
-All engines compiled as native `--release` Rust binaries (`benchmark/rust_competitors/`). In `--plain` mode, `pdf4rag` matches `pdf-inspector` wall speed (`58.9–59.6` vs `59.2 p/s`) at **3.4× lower peak RSS** (`45.6` vs `155.3 MB`) while beating `pdf-inspector` by **+15.2 pp Table TEDS / +16.0 pp Heading MHS** and beating `pdf_oxide` by **+78.2 pp Table TEDS / +57.3 pp Heading MHS**.
+All engines compiled as native `--release` Rust binaries (`benchmark/rust_competitors/`). In `--plain` mode, `pdf4rag` tracks `pdf-inspector` wall speed (`55.9–56.0` vs `59.2 p/s`) at **3.4× lower peak RSS** (`45.2` vs `155.3 MB`) while beating `pdf-inspector` by **+15.2 pp Table TEDS / +16.0 pp Heading MHS** and beating `pdf_oxide` by **+78.2 pp Table TEDS / +57.3 pp Heading MHS**.
 
 | Rust Engine | Wall p/s | Peak RSS | Text Sim | NID | WER ↓ | Table TEDS | Heading MHS | Determ. |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`pdf4rag` (CLI, `-w 4 --plain`)** | 59.6 | 45.7 MB | **94.6%** | **92.6%** | **11.4%** | **93.0%** | **86.7%** | **100%** |
-| **`pdf4rag` (CLI, `-w 1 --plain`)** | 58.9 | 45.6 MB | **94.6%** | **92.6%** | **11.4%** | **93.0%** | **86.7%** | **100%** |
-| **`pdf4rag` (CLI, `-w 4`)** | 38.2 | 210.6 MB | **94.6%** | **92.6%** | **11.4%** | **93.0%** | **86.7%** | **100%** |
-| **`pdf4rag` (CLI, `-w 1`)** | 38.1 | 210.6 MB | **94.6%** | **92.6%** | **11.4%** | **93.0%** | **86.7%** | **100%** |
+| **`pdf4rag` (CLI, `-w 4 --plain`)** | 55.9 | 45.2 MB | **94.6%** | **92.6%** | **11.5%** | **93.0%** | **86.7%** | **100%** |
+| **`pdf4rag` (CLI, `-w 1 --plain`)** | 56.0 | 45.2 MB | **94.6%** | **92.6%** | **11.5%** | **93.0%** | **86.7%** | **100%** |
+| **`pdf4rag` (CLI, `-w 4`)** | 36.6 | 252.1 MB | **94.6%** | **92.6%** | **11.5%** | **93.0%** | **86.7%** | **100%** |
+| **`pdf4rag` (CLI, `-w 1`)** | 36.5 | 252.1 MB | **94.6%** | **92.6%** | **11.5%** | **93.0%** | **86.7%** | **100%** |
 | `pdf-inspector` `1.27.2` (Markdown) | 59.2 | 155.3 MB | 92.7% | 90.4% | 14.9% | 77.8% | 70.7% | **100%** |
 | `pdf_oxide` `0.3.78` (Markdown) | 63.5 | **38.2 MB** | 90.2% | 87.9% | 20.2% | 14.8% | 29.4% | **100%** |
 | `pdf-extract` `0.12.1` (raw text) | 65.2 | 150.1 MB | 90.7% | 88.3% | 21.1% | N/A | N/A | **100%** |
@@ -253,14 +254,14 @@ All engines compiled as native `--release` Rust binaries (`benchmark/rust_compet
 
 #### 2b. Large-Scale Throughput — 10,000-Page Stress PDF (`11_stress_10000pages`, Native Rust)
 
-On a single core (`-w 1`), `pdf4rag` is **2.3× faster** than native `pdf-inspector` (`1.255 s` vs `2.858 s`) at **3.5× lower RSS** (`63.6` vs `222.9 MB`), **19.3× faster** than `pdf_oxide` (`24.228 s`), and faster than raw `pdf-extract` (`1.643 s`). With `-w 4`, `pdf4rag` drops to **0.433 s** (**23,074.8 p/s** — **6.6× faster** than `pdf-inspector` and **56.0× faster** than `pdf_oxide`).
+On a single core (`-w 1`), `pdf4rag` is **2.1× faster** than native `pdf-inspector` (`1.332 s` vs `2.858 s`) at **3.5× lower RSS** (`64.4` vs `222.9 MB`), **18.2× faster** than `pdf_oxide` (`24.228 s`), and faster than raw `pdf-extract` (`1.643 s`). With `-w 4`, `pdf4rag` drops to **0.436 s** (**22,953.0 p/s** — **6.6× faster** than `pdf-inspector` and **55.6× faster** than `pdf_oxide`).
 
 | Rust Engine | Wall (s) | Pages/s | Peak RSS (MB) | Char Sim | Chunk Order | Table TEDS | Heading MHS | Status |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **`pdf4rag` (CLI, `-w 4`)** | **0.433** | **23,074.8** | 170.7 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
-| **`pdf4rag` (CLI, `-w 4 --plain`)** | 0.434 | 23,027.1 | 169.5 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
-| **`pdf4rag` (CLI, `-w 1 --plain`)** | 1.247 | 8,018.0 | **63.3** | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
-| **`pdf4rag` (CLI, `-w 1`)** | 1.255 | 7,969.9 | 63.6 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
+| **`pdf4rag` (CLI, `-w 4`)** | **0.436** | **22,953.0** | 167.5 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
+| **`pdf4rag` (CLI, `-w 4 --plain`)** | 0.454 | 22,021.3 | 167.1 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
+| **`pdf4rag` (CLI, `-w 1 --plain`)** | 1.332 | 7,507.6 | **64.4** | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
+| **`pdf4rag` (CLI, `-w 1`)** | 1.333 | 7,501.5 | 64.9 | **100.0%** | **100.0%** | **100.0%** | 75.0%\* | OK |
 | `pdf-inspector` `1.27.2` (Markdown) | 2.858 | 3,498.3 | 222.9 | 64.3% | 59.2% | **100.0%** | 75.0% | OK |
 | `pdf_oxide` `0.3.78` (Markdown) | 24.228 | 412.8 | 115.9 | **100.0%** | **100.0%** | **100.0%** | **100.0%** | OK |
 | `pdf-extract` `0.12.1` (raw text) | 1.643 | 6,088.2 | 71.4 | 99.6% | **100.0%** | N/A | N/A | OK |
