@@ -556,7 +556,7 @@ fn test_backdrop_figure_isolated_while_full_page_scan_preserved() {
         "table-enclosing shadow figure should be isolated"
     );
     assert!(
-        out_b.iter().any(|e| matches!(e, Assembled::Table(_, _, _))),
+        out_b.iter().any(|e| matches!(e, Assembled::Table(_))),
         "enclosed table must still be emitted"
     );
 
@@ -1104,7 +1104,7 @@ fn test_merged_striped_table_attaches_unshaded_header_without_top_rule() {
     let tbls: Vec<String> = out
         .into_iter()
         .filter_map(|a| match a {
-            Assembled::Table(s, _, _) => Some(s),
+            Assembled::Table(meta) => Some(meta.md),
             _ => None,
         })
         .collect();
@@ -1209,4 +1209,124 @@ fn test_rotated_group_preserves_per_block_heading_sync() {
         text_blocks.iter().any(|b| b.kind == "paragraph"),
         "preceding rotated paragraph must remain a separate paragraph block: {text_blocks:?}"
     );
+}
+
+fn make_spanned_grid(
+    rows: &[&[&str]],
+    has_spans: bool,
+) -> crate::tables::SpannedTable {
+    let num_rows = rows.len();
+    let num_cols = rows.first().map_or(0, |r| r.len());
+    let mut cells = Vec::new();
+    let mut grid_text = Vec::with_capacity(num_rows);
+    for (r, row) in rows.iter().enumerate() {
+        let mut grow = Vec::with_capacity(num_cols);
+        for (c, &txt) in row.iter().enumerate() {
+            grow.push((!txt.is_empty()).then(|| txt.to_string()));
+            cells.push(crate::tables::SpannedCell {
+                row: r,
+                col: c,
+                rowspan: 1,
+                colspan: 1,
+                text: txt.to_string(),
+            });
+        }
+        grid_text.push(grow);
+    }
+    crate::tables::SpannedTable {
+        num_rows,
+        num_cols,
+        cells,
+        has_spans,
+        grid_text,
+    }
+}
+
+#[test]
+fn table_repair_mode_parses_case_insensitively_and_rejects_invalid() {
+    assert_eq!(
+        "off".parse::<TableRepairMode>().unwrap(),
+        TableRepairMode::Off
+    );
+    assert_eq!(
+        "AUTO".parse::<TableRepairMode>().unwrap(),
+        TableRepairMode::Auto
+    );
+    assert_eq!(
+        "All".parse::<TableRepairMode>().unwrap(),
+        TableRepairMode::All
+    );
+    assert!("never".parse::<TableRepairMode>().is_err());
+    assert_eq!(TableRepairMode::default(), TableRepairMode::Auto);
+    assert_eq!(TableRepairMode::Off.as_str(), "off");
+    assert_eq!(TableRepairMode::Auto.as_str(), "auto");
+    assert_eq!(TableRepairMode::All.as_str(), "all");
+}
+
+#[test]
+fn should_repair_table_respects_mode_and_complexity_heuristics() {
+    let clean = make_spanned_grid(
+        &[
+            &["Metric", "2023", "2024"],
+            &["Revenue", "100", "120"],
+            &["Profit", "25", "34"],
+        ],
+        false,
+    );
+    assert!(!should_repair_table(TableRepairMode::Off, &clean));
+    assert!(!should_repair_table(TableRepairMode::Auto, &clean));
+    assert!(should_repair_table(TableRepairMode::All, &clean));
+
+    let spanned = make_spanned_grid(
+        &[
+            &["Metric", "2023", "2024"],
+            &["Revenue", "100", "120"],
+            &["Profit", "25", "34"],
+        ],
+        true,
+    );
+    assert!(should_repair_table(TableRepairMode::Auto, &spanned));
+
+    let sparse = make_spanned_grid(
+        &[&["A", "", "C"], &["", "1", ""], &["", "", "2"]],
+        false,
+    );
+    assert!(should_repair_table(TableRepairMode::Auto, &sparse));
+
+    let fragmented = make_spanned_grid(
+        &[&["A", "B", "C", "Total"], &["1", "2", "3", "6"]],
+        false,
+    );
+    assert!(should_repair_table(TableRepairMode::Auto, &fragmented));
+
+    let multiline = make_spanned_grid(
+        &[&["Col A\nSub A", "Col B\nSub B"], &["Val 1", "Val 2"]],
+        false,
+    );
+    assert!(should_repair_table(TableRepairMode::Auto, &multiline));
+}
+
+#[test]
+fn extract_nearby_context_prefers_captions_and_caps_utf8_at_400_chars() {
+    let ctx = extract_nearby_context(
+        Some("3. Financial Performance"),
+        Some("Some long body paragraph."),
+        Some("Figure 2: Quarterly revenue growth (€M) across EMEA."),
+    )
+    .expect("context");
+    assert!(ctx.contains("Section: 3. Financial Performance"));
+    assert!(ctx.contains("Caption: Figure 2: Quarterly revenue growth"));
+
+    let long_heading = "日本語見出し".repeat(100);
+    let capped = extract_nearby_context(Some(&long_heading), None, None).expect("capped");
+    assert!(capped.chars().count() <= 400);
+}
+
+#[test]
+fn render_clip_unions_figures_and_tables() {
+    let fig = BBox::new(50.0, 100.0, 200.0, 220.0);
+    let tbl = BBox::new(100.0, 300.0, 400.0, 420.0);
+    let clip = render_clip(&[fig, tbl], 612.0, 792.0, 1.0).expect("clip");
+    assert_eq!(clip, (49, 99, 401, 421));
+    assert_eq!(render_clip(&[], 612.0, 792.0, 1.0), None);
 }

@@ -112,6 +112,45 @@ pub fn plain_output() -> bool {
     crate::env_flag("PDF_PLAIN")
 }
 
+/// Policy controlling hybrid Vision + local LLM table-to-table repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableRepairMode {
+    /// Never send tables to the LLM (100% local extraction).
+    Off,
+    /// When an LLM is configured, repair complex or low-confidence tables only.
+    #[default]
+    Auto,
+    /// When an LLM is configured, repair every detected table.
+    All,
+}
+
+impl TableRepairMode {
+    /// Canonical lowercase CLI/serialization label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::All => "all",
+        }
+    }
+}
+
+impl std::str::FromStr for TableRepairMode {
+    type Err = crate::error::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            "all" => Ok(Self::All),
+            other => Err(crate::error::Error::InvalidOption(format!(
+                "invalid table_repair mode {other:?}; expected one of: off, auto, all"
+            ))),
+        }
+    }
+}
+
 /// Structured table payload attached to a `"table"` [`DocumentBlock`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableBlockData {
@@ -127,6 +166,20 @@ pub struct TableBlockData {
     pub has_spans: bool,
     /// HTML `<table>` rendering supporting `colspan` and `rowspan`.
     pub html: String,
+}
+
+impl TableBlockData {
+    /// Build structured table metadata from a [`crate::tables::SpannedTable`].
+    pub(crate) fn from_spanned(spanned: &crate::tables::SpannedTable) -> Self {
+        Self {
+            num_rows: spanned.num_rows,
+            num_cols: spanned.num_cols,
+            rows: spanned.grid_text.clone(),
+            cells: spanned.cells.clone(),
+            has_spans: spanned.has_spans,
+            html: crate::markdown::table_to_html(spanned),
+        }
+    }
 }
 
 /// A structured document element with bounding box and optional metadata,
@@ -184,6 +237,9 @@ pub struct PageResult {
     pub summary_cache_hits: usize,
     /// Figure summaries that needed an LLM call.
     pub summary_cache_misses: usize,
+    /// Tables successfully replaced via hybrid LLM table-to-table repair.
+    #[serde(default)]
+    pub tables_repaired: usize,
     /// Structured blocks recovered from this page (reading order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<DocumentBlock>,
@@ -241,6 +297,14 @@ pub struct PageOptions<'a> {
     /// are still recorded with their bounding box, but no directories or image
     /// files are created on disk.
     pub write_files: bool,
+    /// Whether an LLM endpoint is active for this parse run.
+    pub llm_enabled: bool,
+    /// Whether figure summarization via LLM is enabled.
+    pub image_summary: bool,
+    /// Hybrid Vision + local table-to-table repair policy.
+    pub table_repair: TableRepairMode,
+    /// Whether chart-to-table extraction is enabled inside the figure prompt.
+    pub chart_to_table: bool,
 }
 
 /// A figure-summary job deferred until after the walk (the caller runs these,
@@ -248,16 +312,42 @@ pub struct PageOptions<'a> {
 pub struct PendingSummary {
     /// The placeholder in the page Markdown that the summary replaces.
     pub token: String,
-    /// The cropped figure to summarize.
-    pub image_path: std::path::PathBuf,
+    /// In-memory PNG bytes for the cropped figure (empty when LLM summary is disabled).
+    pub image_bytes: Vec<u8>,
+    /// MIME type for `image_bytes` (currently always `"image/png"`).
+    pub mime: &'static str,
+    /// Compact nearby heading/caption context (`<= 400` chars) for RAG grounding.
+    pub context: Option<String>,
+    /// Whether to request automatic chart-to-table extraction for this figure.
+    pub chart_to_table: bool,
+}
+
+/// A hybrid table-to-table Vision repair job deferred until after the page walk.
+pub struct PendingTableRepair {
+    /// The placeholder in the page Markdown that the repaired table replaces.
+    pub token: String,
+    /// Index of the corresponding `"table"` block in [`LocalParse::blocks`], when `include_blocks` is true.
+    pub block_idx: Option<usize>,
+    /// In-memory PNG bytes of the cropped table region (never persisted to disk).
+    pub image_bytes: Vec<u8>,
+    /// Original locally rendered table Markdown/HTML kept as fallback and prompt anchor.
+    pub local_markdown: String,
+    /// Original plain text content used for truncation validation.
+    pub local_table_text: String,
+    /// Original structured table metadata kept as fallback.
+    pub local_table: Option<TableBlockData>,
+    /// Compact nearby heading/caption context (`<= 400` chars).
+    pub context: Option<String>,
 }
 
 /// Result of the local (pdfminer-equivalent) parse, before summaries/fallback.
 pub struct LocalParse {
-    /// The page Markdown, holding one placeholder token per pending summary.
+    /// The page Markdown, holding one placeholder token per pending summary or table repair.
     pub markdown: String,
     /// Figures cropped and awaiting a summary.
     pub pending_summaries: Vec<PendingSummary>,
+    /// Tables cropped in memory and awaiting hybrid LLM repair.
+    pub pending_table_repairs: Vec<PendingTableRepair>,
     /// Chars of prose and table text extracted, for [`is_scanned_candidate`].
     pub local_text_len: usize,
     /// Tables detected.
@@ -709,16 +799,158 @@ fn figure_insert_index(slots: &[PlacedSlot], fig: &BBox) -> usize {
     slots.len()
 }
 
-type RenderedTable = (String, Option<Box<DocumentBlock>>, usize);
+/// Return whether a locally extracted table should be routed to hybrid
+/// Vision + local LLM table-to-table repair under `mode`.
+pub(crate) fn should_repair_table(
+    mode: TableRepairMode,
+    spanned: &crate::tables::SpannedTable,
+) -> bool {
+    match mode {
+        TableRepairMode::Off => false,
+        TableRepairMode::All => true,
+        TableRepairMode::Auto => is_complex_table(spanned),
+    }
+}
+
+/// Heuristic complexity/degradation signals for [`TableRepairMode::Auto`].
+fn is_complex_table(spanned: &crate::tables::SpannedTable) -> bool {
+    if spanned.has_spans {
+        return true;
+    }
+    let total = spanned.num_rows.saturating_mul(spanned.num_cols);
+    if total == 0 {
+        return false;
+    }
+
+    let mut nonempty = 0usize;
+    let mut short_cells = 0usize;
+    let mut multiline_cells = 0usize;
+    for c in &spanned.cells {
+        let trimmed = c.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        nonempty += 1;
+        if trimmed.chars().count() <= 2 {
+            short_cells += 1;
+        }
+        if trimmed.contains('\n') {
+            multiline_cells += 1;
+        }
+    }
+
+    // Sparse >=3x3 grid (>=40% empty slots).
+    let empty_slots = total.saturating_sub(nonempty);
+    if spanned.num_rows >= 3 && spanned.num_cols >= 3 && empty_slots * 10 >= total * 4 {
+        return true;
+    }
+    // Fragmented >=3-column grid (>=35% non-empty cells <= 2 chars).
+    if spanned.num_cols >= 3 && nonempty > 0 && short_cells * 100 >= nonempty * 35 {
+        return true;
+    }
+    // Dense embedded newlines (>=40% of non-empty cells in >=2x2 grid).
+    if spanned.num_rows >= 2
+        && spanned.num_cols >= 2
+        && nonempty > 0
+        && multiline_cells * 10 >= nonempty * 4
+    {
+        return true;
+    }
+    false
+}
+
+/// Normalize whitespace in a short heading/caption snippet to single spaces.
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `text` looks like a figure/chart/table caption.
+fn looks_like_caption(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "figure", "fig.", "fig ", "chart", "graph", "plot", "table", "tab.", "exhibit", "panel",
+        "diagram", "scheme",
+    ];
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 300 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Build compact nearby page context (`<= 400` Unicode chars) from the active
+/// page heading and adjacent text snippets surrounding a figure or table.
+pub(crate) fn extract_nearby_context(
+    heading: Option<&str>,
+    prev_text: Option<&str>,
+    next_text: Option<&str>,
+) -> Option<String> {
+    const MAX_CONTEXT_CHARS: usize = 400;
+
+    let clean_heading = heading
+        .map(collapse_ws)
+        .map(|s| s.trim_start_matches('#').trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let prev_clean = prev_text.map(collapse_ws).filter(|s| !s.is_empty());
+    let next_clean = next_text.map(collapse_ws).filter(|s| !s.is_empty());
+
+    let caption = [next_clean.as_deref(), prev_clean.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|s| looks_like_caption(s))
+        .or_else(|| {
+            [next_clean.as_deref(), prev_clean.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|s| s.chars().count() <= 160)
+        });
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(h) = clean_heading {
+        parts.push(format!("Section: {h}"));
+    }
+    if let Some(c) = caption {
+        parts.push(format!("Caption: {c}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("\n");
+    let capped: String = joined.chars().take(MAX_CONTEXT_CHARS).collect();
+    (!capped.trim().is_empty()).then_some(capped)
+}
+
+#[derive(Debug, Clone)]
+struct TableRenderMeta {
+    bbox: BBox,
+    md: String,
+    plain_text: String,
+    block: Option<Box<DocumentBlock>>,
+    content_len: usize,
+    complex: bool,
+}
+
+impl TableRenderMeta {
+    fn should_repair(&self, mode: TableRepairMode) -> bool {
+        match mode {
+            TableRepairMode::Off => false,
+            TableRepairMode::All => true,
+            TableRepairMode::Auto => self.complex,
+        }
+    }
+}
+
+type RenderedTable = TableRenderMeta;
 
 #[derive(Debug, Clone)]
 enum Assembled {
     Text(String, Vec<DocumentBlock>, Vec<HeadingStyleMeta>),
-    Table(String, Option<Box<DocumentBlock>>, usize),
+    Table(TableRenderMeta),
     Figure(usize),
 }
 
-fn spanned_plain_text(spanned: &crate::tables::SpannedTable) -> String {
+pub(crate) fn spanned_plain_text(spanned: &crate::tables::SpannedTable) -> String {
     let mut lines = Vec::new();
     for row in &spanned.grid_text {
         let cells: Vec<&str> = row
@@ -746,14 +978,7 @@ fn make_table_block(
         markdown: md,
         level: None,
         ordered: None,
-        table: Some(TableBlockData {
-            num_rows: spanned.num_rows,
-            num_cols: spanned.num_cols,
-            rows: spanned.grid_text.clone(),
-            cells: spanned.cells.clone(),
-            has_spans: spanned.has_spans,
-            html: crate::markdown::table_to_html(spanned),
-        }),
+        table: Some(TableBlockData::from_spanned(spanned)),
         image_path: None,
         lines: Vec::new(),
     }
@@ -794,7 +1019,7 @@ fn page_elements(
         .into_iter()
         .map(|a| match a {
             Assembled::Text(s, _, _) => Emitted::Text(s),
-            Assembled::Table(s, _, _) => Emitted::Table(s),
+            Assembled::Table(meta) => Emitted::Table(meta.md),
             Assembled::Figure(i) => Emitted::Figure(i),
         })
         .collect()
@@ -1384,8 +1609,17 @@ fn page_assembled_with_active_figures(
         };
         let idx = rendered.len();
         let content_len: usize = spanned.cells.iter().map(|c| c.text.chars().count()).sum();
+        let plain_text = spanned_plain_text(&spanned);
+        let complex = should_repair_table(TableRepairMode::Auto, &spanned);
         let blk = include_blocks.then(|| Box::new(make_table_block(t.bbox, md.clone(), &spanned)));
-        rendered.push(Some((md, blk, content_len)));
+        rendered.push(Some(TableRenderMeta {
+            bbox: t.bbox,
+            md,
+            plain_text,
+            block: blk,
+            content_len,
+            complex,
+        }));
         table_boxes.push(t.bbox);
         extra_table_items.push((t.bbox, idx));
     }
@@ -1671,12 +1905,12 @@ fn page_assembled_with_active_figures(
                 }
                 ItemKind::Table(i) => {
                     flush(&mut run, &mut slots, &mut next_run_id);
-                    if let Some((md, blk, content_len)) = rendered[i].clone() {
-                        let tb = blk.as_ref().map_or(item.bbox, |b| {
+                    if let Some(meta) = rendered[i].clone() {
+                        let tb = meta.block.as_ref().map_or(meta.bbox, |b| {
                             BBox::new(b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3])
                         });
                         slots.push(PlacedSlot {
-                            assembled: Assembled::Table(md, blk, content_len),
+                            assembled: Assembled::Table(meta),
                             bbox: tb,
                             run_id: None,
                         });
@@ -1773,19 +2007,20 @@ fn effective_render_scale(page_width: f64, page_height: f64, requested_scale: f3
     }
 }
 
-/// Pixel clip rectangle covering every figure on the page, padded by a pixel so
-/// rounding cannot shave an edge. `None` when the figures already cover
-/// essentially the whole page, in which case clipping buys nothing and would only
-/// cost the form-data rendering that `PdfRenderConfig::clip` switches off.
-fn figure_clip(
-    figures: &[BBox],
+/// Pixel clip rectangle covering every figure and selected table region on the
+/// page, padded by a pixel so rounding cannot shave an edge. `None` when no
+/// boxes are provided or when the union already covers essentially the whole
+/// page, in which case clipping buys nothing and would only cost the form-data
+/// rendering that `PdfRenderConfig::clip` switches off.
+fn render_clip(
+    boxes: &[BBox],
     page_width: f64,
     page_height: f64,
     scale: f32,
 ) -> Option<(i32, i32, i32, i32)> {
     // Past this share of the page there is nothing left to skip.
     const WHOLE_PAGE_AREA_SHARE: f64 = 0.9;
-    let union = figures
+    let union = boxes
         .iter()
         .copied()
         .reduce(|a, b| a.union(&b))
@@ -1804,15 +2039,121 @@ fn figure_clip(
     ))
 }
 
-/// Run the local parse for a single page. Renders figure PNGs into `assets_dir`
-/// and returns markdown with `\x00SUMMARY_..\x00` placeholder tokens for each
-/// figure (filled in later by the summary step).
+/// Expand `bbox` by `pad` PDF points on all sides and clamp to the page bounds.
+fn pad_and_clip_bbox(bbox: BBox, pad: f64, page_width: f64, page_height: f64) -> BBox {
+    let padded = BBox::new(
+        bbox.x0 - pad,
+        bbox.top - pad,
+        bbox.x1 + pad,
+        bbox.bottom + pad,
+    );
+    clip_bbox(&padded, page_width, page_height)
+}
+
+/// Encode an RGBA crop directly to PNG bytes in memory so callers avoid a
+/// disk round-trip and can run Vision LLM tasks even with `write_files = false`.
+fn encode_png(img: &DynamicImage) -> anyhow::Result<Vec<u8>> {
+    use image::ImageEncoder;
+    let rgba = img.to_rgba8();
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(bytes)
+}
+
+/// Crop `bbox` from `page_bitmap` at `scale` and return PNG bytes.
+fn crop_bbox_to_png(img: &DynamicImage, bbox: BBox, scale: f32) -> anyhow::Result<Vec<u8>> {
+    let px = |v: f64| (v * scale as f64).round().max(0.0) as u32;
+    let cx = px(bbox.x0).min(img.width().saturating_sub(1));
+    let cy = px(bbox.top).min(img.height().saturating_sub(1));
+    let cw = px(bbox.width()).min(img.width() - cx).max(1);
+    let ch = px(bbox.height()).min(img.height() - cy).max(1);
+    let cropped = img.crop_imm(cx, cy, cw, ch);
+    encode_png(&cropped)
+}
+
+/// Extract the last Markdown heading text inside a prose item (works whether or
+/// not `include_blocks` was enabled).
+fn last_heading_in_text(text: &str, blocks: &[DocumentBlock]) -> Option<String> {
+    if !blocks.is_empty() {
+        return blocks
+            .iter()
+            .rev()
+            .find(|b| b.kind == "heading")
+            .map(|b| b.text.clone());
+    }
+    text.lines()
+        .rev()
+        .find(|line| {
+            let hashes = line.bytes().take_while(|&b| b == b'#').count();
+            hashes > 0 && hashes <= 6 && line.get(hashes..).is_some_and(|r| r.starts_with(' '))
+        })
+        .map(|line| line.trim_start_matches('#').trim().to_string())
+}
+
+/// Lazily render `page` at `scale`, clipping to `render_boxes` unless the
+/// document carries an AcroForm (where clipped rendering skips form fields).
+fn render_page_once<'a>(
+    bitmap_slot: &'a mut Option<DynamicImage>,
+    page: &PdfPage,
+    scale: f32,
+    render_boxes: &[BBox],
+    page_width: f64,
+    page_height: f64,
+    has_form_data: bool,
+) -> Result<&'a DynamicImage, String> {
+    if let Some(ref img) = *bitmap_slot {
+        return Ok(img);
+    }
+    // Rasterize only the band the crops actually occupy. The bitmap stays
+    // page-sized so every crop coordinate is unchanged, while PDFium skips
+    // shading the rest of the page.
+    let cfg = PdfRenderConfig::new().scale_page_by_factor(scale);
+    let clip = if has_form_data {
+        None
+    } else {
+        render_clip(render_boxes, page_width, page_height, scale)
+    };
+    let cfg = match clip {
+        Some((l, t, r, b)) => cfg.clip(l, t, r, b),
+        None => cfg,
+    };
+    // NOTE: `clear_before_rendering(false)` looks like a free win here -- it
+    // skips a white fill of the whole page bitmap -- and it is not: the clip
+    // stops PDFium *painting* outside the content, but the crop's background
+    // is the cleared colour. The fill is load-bearing.
+    match page.render_with_config(&cfg) {
+        Ok(bmp) => Ok(bitmap_slot.insert(bmp.as_image())),
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+/// Extract the boundary paragraph snippet (`first` or `last`) from an adjacent text item.
+fn adjacent_text_snippet(item: Option<&Assembled>, take_last: bool) -> Option<&str> {
+    let Assembled::Text(text, _, _) = item? else {
+        return None;
+    };
+    if take_last {
+        text.rsplit("\n\n").find(|p| !p.trim().is_empty())
+    } else {
+        text.split("\n\n").find(|p| !p.trim().is_empty())
+    }
+}
+
+/// Run the local parse for a single page. Renders figure crops (and in-memory
+/// table crops when hybrid table repair is active) from at most one PDFium page
+/// render, returning Markdown with placeholder tokens filled by the caller.
 ///
 /// # Errors
 ///
 /// When PDFium cannot load the page's text layer. Everything after that
 /// degrades per element instead: a figure that fails to render or crop becomes
-/// a comment in the Markdown.
+/// a comment in the Markdown, and a table that fails to crop falls back to its
+/// local extraction.
 pub(crate) fn parse_page_local(
     page: &PdfPage,
     page_num: usize,
@@ -1879,8 +2220,24 @@ pub(crate) fn parse_page_local(
     );
     let num_figures = active_fig_bboxes.len();
 
-    // Pre-render the full page once at DPI, so each figure is a crop of it
-    // (matches pdfplumber's render-then-crop). Lazily rendered on first figure.
+    // Compute the union of every figure and selected table that actually needs a
+    // rendered crop so PDFium rasterizes at most one tightly clipped bitmap.
+    let render_figures = !plain && (opts.write_files || (opts.llm_enabled && opts.image_summary));
+    let mut render_boxes: Vec<BBox> = Vec::new();
+    if render_figures {
+        render_boxes.extend_from_slice(&active_fig_bboxes);
+    }
+    if opts.llm_enabled && opts.table_repair != TableRepairMode::Off {
+        for el in &assembled {
+            if let Assembled::Table(meta) = el {
+                if !meta.md.trim().is_empty() && meta.should_repair(opts.table_repair) {
+                    render_boxes.push(pad_and_clip_bbox(meta.bbox, 5.0, page_width, page_height));
+                }
+            }
+        }
+    }
+
+    // Pre-render the page lazily on first crop (figure or repaired table).
     let mut page_bitmap: Option<DynamicImage> = None;
     let requested_scale = opts.resolution as f32 / crate::pdf::PDF_POINTS_PER_INCH as f32;
     let scale = effective_render_scale(page_width, page_height, requested_scale);
@@ -1888,15 +2245,44 @@ pub(crate) fn parse_page_local(
     let mut elements: Vec<String> = Vec::new();
     let mut doc_blocks: Vec<DocumentBlock> = Vec::new();
     let mut heading_styles: Vec<HeadingStyleMeta> = Vec::new();
-    // Built on the first table the walk reaches; a page with no table never pays.
     let mut img_counter = 1usize;
+    let mut table_counter = 0usize;
     let mut image_count = 0usize;
     let mut local_text_len = 0usize;
     let mut pending: Vec<PendingSummary> = Vec::new();
+    let mut pending_tables: Vec<PendingTableRepair> = Vec::new();
+    let mut active_heading: Option<String> = None;
 
-    for element in assembled {
+    // Pre-compute context snippets before moving elements out of `assembled`.
+    let contexts: Vec<Option<String>> = {
+        let mut h: Option<String> = None;
+        let mut out = Vec::with_capacity(assembled.len());
+        for (idx, el) in assembled.iter().enumerate() {
+            match el {
+                Assembled::Text(txt, blks, _) => {
+                    if let Some(found) = last_heading_in_text(txt, blks) {
+                        h = Some(found);
+                    }
+                    out.push(None);
+                }
+                Assembled::Table(_) | Assembled::Figure(_) => {
+                    let prev = idx
+                        .checked_sub(1)
+                        .and_then(|pi| adjacent_text_snippet(assembled.get(pi), true));
+                    let next = adjacent_text_snippet(assembled.get(idx + 1), false);
+                    out.push(extract_nearby_context(h.as_deref(), prev, next));
+                }
+            }
+        }
+        out
+    };
+
+    for (element, ctx) in assembled.into_iter().zip(contexts) {
         match element {
             Assembled::Text(text, mut sub_blocks, sub_hstyles) => {
+                if let Some(found) = last_heading_in_text(&text, &sub_blocks) {
+                    active_heading = Some(found);
+                }
                 local_text_len += text.chars().count();
                 elements.push(text);
                 heading_styles.extend(sub_hstyles);
@@ -1907,22 +2293,77 @@ pub(crate) fn parse_page_local(
                     doc_blocks.extend(sub_blocks);
                 }
             }
-            Assembled::Table(md, tbl_blk, content_len) => {
-                let stripped = md.trim().to_string();
-                if !stripped.is_empty() {
-                    local_text_len += content_len;
-                    elements.push(stripped);
-                    if opts.include_blocks {
-                        if let Some(mut tb) = tbl_blk {
-                            tb.page = page_num;
-                            doc_blocks.push(*tb);
+            Assembled::Table(meta) => {
+                let stripped = meta.md.trim().to_string();
+                if stripped.is_empty() {
+                    continue;
+                }
+                let want_repair = opts.llm_enabled && meta.should_repair(opts.table_repair);
+                let meta_bbox = meta.bbox;
+                let meta_plain_text = meta.plain_text;
+                local_text_len += meta.content_len;
+                let block_idx = if opts.include_blocks {
+                    if let Some(mut tb) = meta.block {
+                        tb.page = page_num;
+                        let idx = doc_blocks.len();
+                        doc_blocks.push(*tb);
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if want_repair {
+                    let padded_bbox = pad_and_clip_bbox(meta_bbox, 5.0, page_width, page_height);
+                    let crop_res = render_page_once(
+                        &mut page_bitmap,
+                        page,
+                        scale,
+                        &render_boxes,
+                        page_width,
+                        page_height,
+                        opts.has_form_data,
+                    )
+                    .and_then(|img| {
+                        crop_bbox_to_png(img, padded_bbox, scale).map_err(|e| e.to_string())
+                    });
+                    match crop_res {
+                        Ok(png_bytes) => {
+                            table_counter += 1;
+                            let token = format!("\x00TABLE_REPAIR_{page_num}_{table_counter}\x00");
+                            let local_table = block_idx.and_then(|bi| doc_blocks[bi].table.clone());
+                            if let Some(bi) = block_idx {
+                                doc_blocks[bi].markdown = token.clone();
+                            }
+                            pending_tables.push(PendingTableRepair {
+                                token: token.clone(),
+                                block_idx,
+                                image_bytes: png_bytes,
+                                local_markdown: stripped,
+                                local_table_text: meta_plain_text,
+                                local_table,
+                                context: ctx.or_else(|| {
+                                    extract_nearby_context(active_heading.as_deref(), None, None)
+                                }),
+                            });
+                            elements.push(token);
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[!] table crop skipped on page {page_num} ({e}); keeping local table"
+                            );
                         }
                     }
                 }
+                elements.push(stripped);
             }
             Assembled::Figure(i) => {
                 let bbox = clip_bbox(&figures[i], page_width, page_height);
-                if !opts.write_files {
+                let in_memory_llm = !opts.write_files && opts.llm_enabled && opts.image_summary;
+                if !opts.write_files && !in_memory_llm {
                     image_count += 1;
                     let fig_md = format!(
                         "<!-- Figure on Page {page_num} (not saved: write_files=false) -->"
@@ -1944,70 +2385,68 @@ pub(crate) fn parse_page_local(
                     elements.push(fig_md);
                     continue;
                 }
+
                 let filename = format!("page_{page_num}_img_{img_counter}.png");
                 img_counter += 1;
                 let full_path = opts.assets_dir.join(&filename);
-                if let Err(e) = std::fs::create_dir_all(opts.assets_dir) {
-                    elements.push(format!(
-                        "<!-- Failed to prepare assets dir on Page {page_num}: {e} -->"
-                    ));
-                    continue;
+                if opts.write_files {
+                    if let Err(e) = std::fs::create_dir_all(opts.assets_dir) {
+                        elements.push(format!(
+                            "<!-- Failed to prepare assets dir on Page {page_num}: {e} -->"
+                        ));
+                        continue;
+                    }
                 }
 
-                let img: &DynamicImage = match page_bitmap {
-                    Some(ref img) => img,
-                    None => {
-                        // Rasterize only the band the figures actually occupy. The
-                        // bitmap stays page-sized, so every crop coordinate below is
-                        // unchanged, but PDFium skips shading the rest of the page --
-                        // and that rasterization is what the per-page cost is made of.
-                        // Measured on corpus doc C (a regulatory summary-figures
-                        // volume, 273 pages, ~1 figure each), the whole-page render cost
-                        // 395 ms/page at -r 300 against 33 ms/page at -r 72, scaling
-                        // as DPI^2.
-                        let cfg = PdfRenderConfig::new().scale_page_by_factor(scale);
-                        let clip = if opts.has_form_data {
-                            None
-                        } else {
-                            figure_clip(&active_fig_bboxes, page_width, page_height, scale)
-                        };
-                        let cfg = match clip {
-                            Some((l, t, r, b)) => cfg.clip(l, t, r, b),
-                            None => cfg,
-                        };
-                        // NOTE: `clear_before_rendering(false)` looks like a free win
-                        // here -- it skips a white fill of the whole page bitmap -- and
-                        // it is not. Measured: it saved only 6 ms/page and changed all
-                        // 273 crops on the figures document, because the clip stops
-                        // PDFium *painting* outside the content but the figure's own
-                        // background is the cleared colour. The fill is load-bearing.
-                        match page.render_with_config(&cfg) {
-                            Ok(bmp) => page_bitmap.insert(bmp.as_image()),
-                            Err(e) => {
+                let img = match render_page_once(
+                    &mut page_bitmap,
+                    page,
+                    scale,
+                    &render_boxes,
+                    page_width,
+                    page_height,
+                    opts.has_form_data,
+                ) {
+                    Ok(img) => img,
+                    Err(e) => {
+                        elements.push(format!(
+                            "<!-- Failed to render page {page_num} for crop: {e} -->"
+                        ));
+                        continue;
+                    }
+                };
+                match crop_bbox_to_png(img, bbox, scale) {
+                    Ok(png_bytes) => {
+                        if opts.write_files {
+                            if let Err(e) = std::fs::write(&full_path, &png_bytes) {
                                 elements.push(format!(
-                                    "<!-- Failed to render page {page_num} for crop: {e:?} -->"
+                                    "<!-- Failed to visual-crop illustration on Page {} at {:?}: {} -->",
+                                    page_num,
+                                    bbox.as_tuple(),
+                                    e
                                 ));
                                 continue;
                             }
                         }
-                    }
-                };
-                let px = |v: f64| (v * scale as f64).round().max(0.0) as u32;
-                let cx = px(bbox.x0).min(img.width().saturating_sub(1));
-                let cy = px(bbox.top).min(img.height().saturating_sub(1));
-                let cw = px(bbox.width()).min(img.width() - cx).max(1);
-                let ch = px(bbox.height()).min(img.height() - cy).max(1);
-                match img.crop_imm(cx, cy, cw, ch).save(&full_path) {
-                    Ok(()) => {
-                        let rel = format!("extracted_assets/{filename}");
                         let token = format!("\x00SUMMARY_{page_num}_{img_counter}\x00");
                         image_count += 1;
+                        let keep_bytes = opts.llm_enabled && opts.image_summary;
                         pending.push(PendingSummary {
                             token: token.clone(),
-                            image_path: full_path.clone(),
+                            image_bytes: if keep_bytes { png_bytes } else { Vec::new() },
+                            mime: "image/png",
+                            context: ctx,
+                            chart_to_table: opts.chart_to_table,
                         });
-                        let fig_md =
-                            format!("![Extracted Asset from Page {page_num}]({rel})\n\n{token}");
+                        let (fig_md, image_path) = if opts.write_files {
+                            let rel = format!("extracted_assets/{filename}");
+                            (
+                                format!("![Extracted Asset from Page {page_num}]({rel})\n\n{token}"),
+                                Some(rel),
+                            )
+                        } else {
+                            (token, None)
+                        };
                         if opts.include_blocks {
                             doc_blocks.push(DocumentBlock {
                                 page: page_num,
@@ -2018,7 +2457,7 @@ pub(crate) fn parse_page_local(
                                 level: None,
                                 ordered: None,
                                 table: None,
-                                image_path: Some(rel),
+                                image_path,
                                 lines: Vec::new(),
                             });
                         }
@@ -2050,6 +2489,7 @@ pub(crate) fn parse_page_local(
     Ok(LocalParse {
         markdown,
         pending_summaries: pending,
+        pending_table_repairs: pending_tables,
         local_text_len,
         num_tables: tables.len(),
         num_images,

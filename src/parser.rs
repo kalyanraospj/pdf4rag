@@ -374,6 +374,10 @@ fn process_loaded_range(
             plain: opts.plain,
             include_blocks: opts.include_blocks,
             write_files: opts.write_files,
+            llm_enabled: llm.is_some(),
+            image_summary: opts.image_summary,
+            table_repair: crate::page::TableRepairMode::Off,
+            chart_to_table: true,
         };
 
         for page_num in start..=end {
@@ -635,21 +639,9 @@ fn dispatch_summaries(
             );
             continue;
         };
-        let bytes = match std::fs::read(&pending.image_path) {
-            Ok(b) => b,
-            Err(e) => {
-                tokens.insert(
-                    token,
-                    format!(
-                        "<!-- Image summarization failed: reading image {}: {e} -->",
-                        pending.image_path.display()
-                    ),
-                );
-                continue;
-            }
-        };
+        let bytes = pending.image_bytes.clone();
         let cache_key = crate::summarizer::cache_key(&bytes, &llm.model);
-        if let Some(cached) = crate::summarizer::lookup_cached(&cache_key, &bytes) {
+        if let Some(cached) = crate::summarizer::cached_summary(&cache_key) {
             tokens.insert(token, cached);
             result.summary_cache_hits += 1;
             continue;
@@ -659,11 +651,10 @@ fn dispatch_summaries(
         waiting.push((draft_idx, token));
         if first {
             result.summary_cache_misses += 1;
-            let mime = crate::summarizer::guess_mime(&pending.image_path);
             let _ = job_tx.send(Job::Figure {
                 key: cache_key,
                 bytes,
-                mime,
+                mime: pending.mime,
             });
         } else {
             // Identical bytes already in flight: one call, many tokens.
