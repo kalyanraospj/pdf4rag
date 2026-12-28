@@ -17,7 +17,7 @@ use pdf4rag::parser::{
     run_persistent_worker_loop, ParseOptions, DEFAULT_LLM_CONCURRENCY, DEFAULT_MAX_CHUNK_TOKENS,
     DEFAULT_RESOLUTION,
 };
-use pdf4rag::LlmConfig;
+use pdf4rag::{LlmConfig, TableRepairMode};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -70,6 +70,16 @@ struct Args {
     /// Skip LLM image/figure summarization (scanned-page OCR fallback still runs).
     #[arg(long)]
     no_image_summary: bool,
+
+    /// Hybrid Vision + local LLM table-to-table repair mode: `off`, `auto`
+    /// (default: repair complex/spanned/low-confidence tables), or `all`.
+    /// Forced to `off` when `--no-llm` is set or no LLM is configured.
+    #[arg(long, default_value = "auto")]
+    table_repair: String,
+
+    /// Disable automatic chart-to-table Markdown extraction inside figure summaries.
+    #[arg(long)]
+    no_chart_to_table: bool,
 
     /// LLM requests allowed in flight across the whole document. Split
     /// between concurrently running worker processes. 1 = fully serial.
@@ -447,6 +457,19 @@ fn select_chunk_indices(spec: &str, total: usize) -> anyhow::Result<Vec<usize>> 
     Ok(out)
 }
 
+fn parse_table_repair_arg(args: &Args) -> anyhow::Result<TableRepairMode> {
+    TableRepairMode::from_str(&args.table_repair).map_err(anyhow::Error::from)
+}
+
+fn effective_table_repair(args: &Args) -> anyhow::Result<TableRepairMode> {
+    let parsed = parse_table_repair_arg(args)?;
+    Ok(if args.no_llm {
+        TableRepairMode::Off
+    } else {
+        parsed
+    })
+}
+
 fn validate(args: &Args) -> anyhow::Result<()> {
     if args.resolution == 0 {
         anyhow::bail!("--resolution must be at least 1 DPI");
@@ -454,6 +477,7 @@ fn validate(args: &Args) -> anyhow::Result<()> {
     if args.llm_concurrency == 0 {
         anyhow::bail!("--llm-concurrency must be at least 1 (use --no-llm to disable the LLM)");
     }
+    let _ = parse_table_repair_arg(args)?;
     if !args.worker {
         let _ = build_chunk_config(args)?;
         if args.highlight_dir.is_some() {
@@ -501,19 +525,16 @@ fn export_tuning_flags(args: &Args) {
 /// which only checks whether the output file appeared -- reported that as
 /// `worker output missing`, hiding the real cause.
 fn run_worker(args: &Args) -> anyhow::Result<()> {
+    let opts = worker_options(args)?;
     if args.worker_batch {
-        return Ok(run_batch_worker_loop(&worker_options(args))?);
+        return Ok(run_batch_worker_loop(&opts)?);
     }
     if args.worker_persistent {
         let assets_dir = args
             .assets_dir
             .as_deref()
             .context("--worker requires --assets-dir")?;
-        return Ok(run_persistent_worker_loop(
-            &args.input,
-            assets_dir,
-            &worker_options(args),
-        )?);
+        return Ok(run_persistent_worker_loop(&args.input, assets_dir, &opts)?);
     }
     let range = args
         .range
@@ -528,23 +549,25 @@ fn run_worker(args: &Args) -> anyhow::Result<()> {
         .worker_out
         .as_deref()
         .context("--worker requires --worker-out")?;
-    parse_range_to(args, assets_dir, &worker_options(args), range, out)
+    parse_range_to(args, assets_dir, &opts, range, out)
 }
 
 /// The options a worker parses with. The LLM configuration arrives through the
 /// `LLM_*` environment the orchestrator set (or its `PDF_NO_LLM=1`), never argv,
 /// and `--llm-concurrency` is this worker's share of the document-wide budget.
-fn worker_options(args: &Args) -> ParseOptions {
-    ParseOptions {
+fn worker_options(args: &Args) -> anyhow::Result<ParseOptions> {
+    Ok(ParseOptions {
         resolution: args.resolution,
         llm: resolve_llm(args),
         num_workers: 1,
-        image_summary: !args.no_image_summary,
+        image_summary: !args.no_image_summary && !args.no_llm,
         llm_concurrency: args.llm_concurrency,
         plain: args.plain,
         write_files: !args.no_write_files,
         include_blocks: args.emit_blocks,
-    }
+        table_repair: effective_table_repair(args)?,
+        chart_to_table: !args.no_chart_to_table && !args.no_llm,
+    })
 }
 
 /// Parse one inclusive page range and write its JSON results to `out`, the file
@@ -589,6 +612,8 @@ fn run_orchestrator(args: &Args) -> anyhow::Result<()> {
         plain: args.plain,
         write_files: args.format == OutputFormat::Markdown,
         include_blocks: need_blocks,
+        table_repair: effective_table_repair(args)?,
+        chart_to_table: !args.no_chart_to_table && !args.no_llm,
     };
 
     let outcome = parse_pdf(&input_path, &output_md_path, &assets_dir, &opts)?;
@@ -727,5 +752,49 @@ mod tests {
         for bad in ["", "0", "4-2", "abc", "1-x"] {
             assert!(parse_page_filter(bad).is_err(), "expected err for {bad:?}");
         }
+    }
+
+    #[test]
+    fn cli_parses_table_repair_and_chart_to_table_defaults_and_overrides() {
+        let default_args = Args::try_parse_from(["pdf4rag", "-i", "a.pdf"]).expect("default");
+        assert_eq!(default_args.table_repair, "auto");
+        assert!(!default_args.no_chart_to_table);
+        assert_eq!(
+            parse_table_repair_arg(&default_args).unwrap(),
+            TableRepairMode::Auto
+        );
+
+        let custom = Args::try_parse_from([
+            "pdf4rag",
+            "-i",
+            "a.pdf",
+            "--table-repair",
+            "all",
+            "--no-chart-to-table",
+        ])
+        .expect("custom");
+        assert_eq!(
+            parse_table_repair_arg(&custom).unwrap(),
+            TableRepairMode::All
+        );
+        assert!(custom.no_chart_to_table);
+
+        let no_llm = Args::try_parse_from([
+            "pdf4rag",
+            "-i",
+            "a.pdf",
+            "--table-repair",
+            "all",
+            "--no-llm",
+        ])
+        .expect("no-llm");
+        assert_eq!(
+            effective_table_repair(&no_llm).unwrap(),
+            TableRepairMode::Off
+        );
+
+        let bad = Args::try_parse_from(["pdf4rag", "-i", "a.pdf", "--table-repair", "bogus"])
+            .expect("clap parses string");
+        assert!(validate(&bad).is_err());
     }
 }
