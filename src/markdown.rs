@@ -221,6 +221,56 @@ pub fn table_to_html(table: &crate::tables::SpannedTable) -> String {
         ri += 1;
     }
 
+    // When row 0 has a group-spanning header (`colspan > 1`), a following
+    // non-numeric label row (e.g. "Q1 | Q2 | Q3" under "2024") is a sub-header
+    // even if no cell in row 0 explicitly carried `rowspan="2"`.
+    let row0_has_colspan = rows
+        .first()
+        .is_some_and(|r| r.iter().any(|c| c.colspan > 1));
+    if row0_has_colspan && rows.len() >= 3 && header_rows < rows.len() - 1 {
+        let is_numeric_cell = |s: &str| -> bool {
+            let t = s.trim();
+            if t.is_empty() {
+                return false;
+            }
+            let digits = t.chars().filter(char::is_ascii_digit).count();
+            let alpha = t.chars().filter(|c| c.is_alphabetic()).count();
+            digits > 0 && alpha == 0
+        };
+        let row_numeric_frac = |r: &[&crate::tables::SpannedCell]| -> (usize, f64) {
+            let non_empty: Vec<&str> = r
+                .iter()
+                .map(|c| c.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                return (0, 0.0);
+            }
+            let num = non_empty.iter().filter(|&&t| is_numeric_cell(t)).count();
+            (non_empty.len(), num as f64 / non_empty.len() as f64)
+        };
+        let body_has_numbers = rows[header_rows + 1..]
+            .iter()
+            .any(|r| row_numeric_frac(r).1 >= 0.4);
+        if body_has_numbers {
+            let max_hdr = rows.len().saturating_sub(1).min(3);
+            while header_rows < max_hdr {
+                let (ne, nf) = row_numeric_frac(&rows[header_rows]);
+                if ne >= 2 && nf < 0.35 {
+                    header_rows += 1;
+                    let reach = rows[header_rows - 1]
+                        .iter()
+                        .map(|c| (header_rows - 1 + c.rowspan).min(rows.len()))
+                        .max()
+                        .unwrap_or(header_rows);
+                    header_rows = header_rows.max(reach).min(rows.len());
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     let esc = |s: &str| -> String {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -328,10 +378,7 @@ fn split_gfm_row(line: &str) -> Option<Vec<String>> {
         segments.pop();
     }
 
-    let cells: Vec<String> = segments
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .collect();
+    let cells: Vec<String> = segments.into_iter().map(|s| s.trim().to_string()).collect();
     if cells.len() >= 2 || (cells.len() == 1 && leading_pipe && ended_with_unescaped_pipe) {
         Some(cells)
     } else {
@@ -740,6 +787,81 @@ mod tests {
         assert!(
             parse_gfm_table(dropped_data).is_none(),
             "over-long row with non-empty extra cells must be rejected rather than silently truncated"
+        );
+    }
+
+    #[test]
+    fn table_to_html_promotes_subheader_row_under_colspan_banner() {
+        use crate::tables::{SpannedCell, SpannedTable};
+        let table = SpannedTable {
+            num_rows: 3,
+            num_cols: 3,
+            grid_text: vec![],
+            cells: vec![
+                SpannedCell {
+                    row: 0,
+                    col: 0,
+                    rowspan: 1,
+                    colspan: 1,
+                    text: "Metric".into(),
+                },
+                SpannedCell {
+                    row: 0,
+                    col: 1,
+                    rowspan: 1,
+                    colspan: 2,
+                    text: "2024".into(),
+                },
+                SpannedCell {
+                    row: 1,
+                    col: 0,
+                    rowspan: 1,
+                    colspan: 1,
+                    text: "Line Item".into(),
+                },
+                SpannedCell {
+                    row: 1,
+                    col: 1,
+                    rowspan: 1,
+                    colspan: 1,
+                    text: "Q1".into(),
+                },
+                SpannedCell {
+                    row: 1,
+                    col: 2,
+                    rowspan: 1,
+                    colspan: 1,
+                    text: "Q2".into(),
+                },
+                SpannedCell {
+                    row: 2,
+                    col: 0,
+                    rowspan: 1,
+                    colspan: 1,
+                    text: "Revenue".into(),
+                },
+                SpannedCell {
+                    row: 2,
+                    col: 1,
+                    rowspan: 1,
+                    colspan: 1,
+                    text: "100".into(),
+                },
+                SpannedCell {
+                    row: 2,
+                    col: 2,
+                    rowspan: 1,
+                    colspan: 1,
+                    text: "120".into(),
+                },
+            ],
+            has_spans: true,
+        };
+        let html = table_to_html(&table);
+        assert!(html.contains("<th>Q1</th><th>Q2</th>"), "got:\n{html}");
+        assert!(
+            html.contains("<tbody>\n    <tr><td>Revenue</td><td>100</td><td>120</td></tr>"),
+            "got:\n{html}"
         );
     }
 }

@@ -25,6 +25,8 @@ fn ch_sized(text: char, x0: f64, x1: f64, top: f64, size: f64, bold: bool) -> Ch
         rotated_bbox: None,
         bold,
         forced_word_start: false,
+        italic: false,
+        strikeout: false,
         line_break_hyphen: false,
     }
 }
@@ -254,6 +256,8 @@ fn test_rotated_text_projects_into_baseline_frame() {
                     rotated_bbox: Some(BBox::new(rx0, rtop, rx1, rtop + size)),
                     bold,
                     forced_word_start: false,
+                    italic: false,
+                    strikeout: false,
                     line_break_hyphen: false,
                 });
             }
@@ -374,6 +378,8 @@ fn push_rot90_word(
             rotated_bbox: Some(BBox::new(rx0, rtop, rx0 + size * 0.6, rtop + size)),
             bold: false,
             forced_word_start: false,
+            italic: false,
+            strikeout: false,
             line_break_hyphen: false,
         });
     }
@@ -450,6 +456,8 @@ fn test_upright_prose_fragment_edge_overlap_preserved() {
             rotated_bbox: None,
             bold: false,
             forced_word_start: false,
+            italic: false,
+            strikeout: false,
             line_break_hyphen: false,
         },
         Char {
@@ -464,6 +472,8 @@ fn test_upright_prose_fragment_edge_overlap_preserved() {
             rotated_bbox: None,
             bold: false,
             forced_word_start: false,
+            italic: false,
+            strikeout: false,
             line_break_hyphen: false,
         },
         Char {
@@ -478,6 +488,8 @@ fn test_upright_prose_fragment_edge_overlap_preserved() {
             rotated_bbox: None,
             bold: false,
             forced_word_start: false,
+            italic: false,
+            strikeout: false,
             line_break_hyphen: false,
         },
     ];
@@ -1211,10 +1223,7 @@ fn test_rotated_group_preserves_per_block_heading_sync() {
     );
 }
 
-fn make_spanned_grid(
-    rows: &[&[&str]],
-    has_spans: bool,
-) -> crate::tables::SpannedTable {
+fn make_spanned_grid(rows: &[&[&str]], has_spans: bool) -> crate::tables::SpannedTable {
     let num_rows = rows.len();
     let num_cols = rows.first().map_or(0, |r| r.len());
     let mut cells = Vec::new();
@@ -1287,16 +1296,10 @@ fn should_repair_table_respects_mode_and_complexity_heuristics() {
     );
     assert!(should_repair_table(TableRepairMode::Auto, &spanned));
 
-    let sparse = make_spanned_grid(
-        &[&["A", "", "C"], &["", "1", ""], &["", "", "2"]],
-        false,
-    );
+    let sparse = make_spanned_grid(&[&["A", "", "C"], &["", "1", ""], &["", "", "2"]], false);
     assert!(should_repair_table(TableRepairMode::Auto, &sparse));
 
-    let fragmented = make_spanned_grid(
-        &[&["A", "B", "C", "Total"], &["1", "2", "3", "6"]],
-        false,
-    );
+    let fragmented = make_spanned_grid(&[&["A", "B", "C", "Total"], &["1", "2", "3", "6"]], false);
     assert!(should_repair_table(TableRepairMode::Auto, &fragmented));
 
     let multiline = make_spanned_grid(

@@ -19,6 +19,8 @@ fn mkchar(text: char, x0: f64, x1: f64, top: f64) -> Char {
         angle_deg: 0.0,
         rotated_bbox: None,
         bold: false,
+        italic: false,
+        strikeout: false,
         forced_word_start: false,
         line_break_hyphen: false,
     }
@@ -37,6 +39,8 @@ fn mkchar_sized(text: char, x0: f64, x1: f64, top: f64, size: f64) -> Char {
         angle_deg: 0.0,
         rotated_bbox: None,
         bold: false,
+        italic: false,
+        strikeout: false,
         forced_word_start: false,
         line_break_hyphen: false,
     }
@@ -55,6 +59,8 @@ fn mkchar_forced(text: char, x0: f64, x1: f64, top: f64, size: f64) -> Char {
         angle_deg: 0.0,
         rotated_bbox: None,
         bold: false,
+        italic: false,
+        strikeout: false,
         forced_word_start: true,
         line_break_hyphen: false,
     }
@@ -73,6 +79,8 @@ fn mkchar_hyphen(x0: f64, x1: f64, top: f64) -> Char {
         angle_deg: 0.0,
         rotated_bbox: None,
         bold: false,
+        italic: false,
+        strikeout: false,
         forced_word_start: false,
         line_break_hyphen: true,
     }
@@ -426,16 +434,27 @@ fn cluster_by_accepts_both_signed_zeros() {
 
 #[test]
 fn test_collapse_spaced_dot_leaders_keeps_short_ellipses() {
-    let mut leader: Vec<(String, bool)> = (0..6).map(|_| (".".to_string(), false)).collect();
-    leader.insert(0, ("Contents".to_string(), false));
-    leader.push(("12".to_string(), false));
+    let mk = |s: &str| WordSpan {
+        text: s.to_string(),
+        bold: false,
+        italic: false,
+        strikeout: false,
+        x0: 0.0,
+        x1: 5.0,
+        top: 0.0,
+        bottom: 10.0,
+        size: 10.0,
+    };
+    let mut leader: Vec<WordSpan> = (0..6).map(|_| mk(".")).collect();
+    leader.insert(0, mk("Contents"));
+    leader.push(mk("12"));
     collapse_spaced_dot_leaders(&mut leader);
     assert_eq!(
-        leader.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(),
+        leader.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
         vec!["Contents", "......", "12"]
     );
 
-    let mut ellipsis: Vec<(String, bool)> = (0..3).map(|_| (".".to_string(), false)).collect();
+    let mut ellipsis: Vec<WordSpan> = (0..3).map(|_| mk(".")).collect();
     collapse_spaced_dot_leaders(&mut ellipsis);
     assert_eq!(ellipsis.len(), 3);
 }

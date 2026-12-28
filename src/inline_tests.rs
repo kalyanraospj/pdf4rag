@@ -20,6 +20,7 @@ fn mkline(text: &str, bold_flags: &[bool]) -> Line {
             bold_flags.iter().filter(|b| **b).count() as f64 / bold_flags.len() as f64
         },
         bold_words: bold_flags.to_vec(),
+        extra_styles: Vec::new(),
         hyphenated: false,
         upright: true,
         // Stream order is irrelevant to these tests; every fixture line
@@ -314,5 +315,28 @@ fn test_join_lines_tracked_offsets_plain_and_hyphenated() {
     assert_eq!(
         slice(&cjoined, cspans[1].char_start, cspans[1].char_end),
         "contained module"
+    );
+}
+
+#[test]
+fn test_italic_strikeout_sup_sub_inline_styles() {
+    use crate::text::{STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_SUB, STYLE_SUP};
+
+    let mut line = mkline(
+        "old note H 2 O x 2",
+        &[false, true, false, false, false, false, false],
+    );
+    line.extra_styles = vec![
+        STYLE_STRIKEOUT,
+        STYLE_ITALIC,
+        0,
+        STYLE_SUB,
+        0,
+        STYLE_ITALIC,
+        STYLE_SUP,
+    ];
+    assert_eq!(
+        emphasized_from(&line, 0),
+        "~~old~~ ***note*** H <sub>2</sub> O *x* <sup>2</sup>"
     );
 }

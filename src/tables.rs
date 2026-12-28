@@ -2500,9 +2500,12 @@ pub fn extract_spanned_table(table: &DetectedTable, by_mid: &[&crate::text::Char
             .iter()
             .map(|c| c.bottom)
             .fold(f64::NEG_INFINITY, f64::max);
+        if !rb_y0.is_finite() || !rb_y1.is_finite() || rb_y1 <= rb_y0 {
+            continue;
+        }
         let lo = by_mid.partition_point(|c| v_mid(c) < rb_y0);
         let hi = by_mid.partition_point(|c| v_mid(c) < rb_y1);
-        let band_chars: Vec<&crate::text::Char> = by_mid[lo..hi].to_vec();
+        let band_chars: Vec<&crate::text::Char> = by_mid.get(lo..hi).unwrap_or(&[]).to_vec();
 
         for (c, cell_opt) in row_boxes.iter().enumerate() {
             if covered[r][c] {
@@ -2773,7 +2776,9 @@ pub fn extract_table_cells(
         // Half-open on the far edges, matching pdfplumber's `char_in_bbox`.
         let lo = by_mid.partition_point(|c| v_mid(c) < rb_top);
         let hi = by_mid.partition_point(|c| v_mid(c) < rb_bottom);
-        let row_chars: Vec<&crate::text::Char> = by_mid[lo..hi]
+        let row_chars: Vec<&crate::text::Char> = by_mid
+            .get(lo..hi)
+            .unwrap_or(&[])
             .iter()
             .copied()
             .filter(|c| {
@@ -3840,6 +3845,8 @@ mod tests {
                 rotated_bbox: None,
                 bold: false,
                 forced_word_start: false,
+                italic: false,
+                strikeout: false,
                 line_break_hyphen: false,
             });
         }
@@ -4709,6 +4716,8 @@ mod tests {
                         rotated_bbox: None,
                         bold: true,
                         forced_word_start: false,
+                        italic: false,
+                        strikeout: false,
                         line_break_hyphen: false,
                     });
                 }
@@ -4731,6 +4740,8 @@ mod tests {
                         rotated_bbox: None,
                         bold: false,
                         forced_word_start: false,
+                        italic: false,
+                        strikeout: false,
                         line_break_hyphen: false,
                     });
                 }
@@ -5080,6 +5091,8 @@ mod tests {
                     rotated_bbox: None,
                     bold: false,
                     forced_word_start: false,
+                    italic: false,
+                    strikeout: false,
                     line_break_hyphen: false,
                 });
             }
@@ -5189,5 +5202,32 @@ mod tests {
             2,
             "merged table must not steal a row owned by a sibling table above it"
         );
+    }
+
+    #[test]
+    fn test_extract_spanned_table_tolerates_inverted_cell_bbox() {
+        let inverted = BBox::new(10.0, 200.0, 100.0, 150.0);
+        let dt = DetectedTable {
+            bbox: BBox::new(10.0, 100.0, 100.0, 200.0),
+            cells: vec![inverted],
+        };
+        let ch = crate::text::Char {
+            text: 'A',
+            x0: 20.0,
+            x1: 28.0,
+            top: 160.0,
+            bottom: 170.0,
+            upright: true,
+            size: 10.0,
+            angle_deg: 0.0,
+            rotated_bbox: None,
+            bold: false,
+            italic: false,
+            strikeout: false,
+            forced_word_start: false,
+            line_break_hyphen: false,
+        };
+        let spanned = extract_spanned_table(&dt, &[&ch]);
+        assert_eq!(spanned.num_rows, 1);
     }
 }

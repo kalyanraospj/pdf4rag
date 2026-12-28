@@ -118,6 +118,15 @@ impl TextTolerance {
     }
 }
 
+/// Per-word extra inline style bitflags stored on [`Line::extra_styles`].
+pub(crate) const STYLE_ITALIC: u8 = 1 << 0;
+/// Word is struck through by a horizontal vector rule across its vertical middle.
+pub(crate) const STYLE_STRIKEOUT: u8 = 1 << 1;
+/// Word is a superscript relative to the line's dominant baseline and font size.
+pub(crate) const STYLE_SUP: u8 = 1 << 2;
+/// Word is a subscript relative to the line's dominant baseline and font size.
+pub(crate) const STYLE_SUB: u8 = 1 << 3;
+
 /// A single character with the geometry pdfplumber needs. Coordinates are
 /// top-down points (same convention as everything else in this crate).
 #[derive(Debug, Clone)]
@@ -156,6 +165,10 @@ pub struct Char {
     /// study reports among them) set their headings in body-size bold, leaving
     /// font size with nothing to see.
     pub bold: bool,
+    /// The glyph's font descriptor reports italic (`FPDFText_GetFontInfo` italic flag).
+    pub italic: bool,
+    /// A thin horizontal vector rule crosses the vertical middle of this glyph.
+    pub strikeout: bool,
     /// PDFium flagged this char as a hyphen via `FPDFText_IsHyphen`, i.e. it is
     /// a *line-break* hyphen splitting one word across two lines, not a real
     /// punctuation hyphen like the one in "non-prednisone". PDFium reports these
@@ -200,6 +213,10 @@ pub struct Line {
     /// (see [`crate::inline`]), and because a `**` cannot open mid-word without
     /// escaping. Empty for a line with no words.
     pub bold_words: Vec<bool>,
+    /// Optional per-word extra style bitflags (`STYLE_ITALIC`, `STYLE_STRIKEOUT`,
+    /// `STYLE_SUP`, `STYLE_SUB`), parallel to [`Line::bold_words`]. Empty when
+    /// no extra styles are recorded.
+    pub extra_styles: Vec<u8>,
     /// The rightmost non-whitespace char is a PDFium line-break hyphen, i.e.
     /// this line's last word continues on the next one. See
     /// [`Char::line_break_hyphen`].
@@ -474,7 +491,7 @@ pub fn extract_lines<C: Borrow<Char>>(chars: &[C], tol: TextTolerance) -> Vec<Li
 /// and `bold` are measured over the ink only.
 fn line_geometry(
     line_chars: &[&Char],
-    words: &[(String, bool)],
+    words: &[WordSpan],
     hyphenated: bool,
     upright: bool,
     stream_first: usize,
@@ -497,10 +514,71 @@ fn line_geometry(
             }
         }
     }
+    let line_size = modal_size(line_chars);
+    let mut norm_top_sum = 0.0;
+    let mut norm_bot_sum = 0.0;
+    let mut norm_count = 0usize;
+    if usable_size(line_size) {
+        for c in line_chars {
+            if !c.text.is_whitespace()
+                && usable_size(c.size)
+                && (c.size - line_size).abs() <= 0.6
+                && c.top.is_finite()
+                && c.bottom.is_finite()
+            {
+                norm_top_sum += c.top;
+                norm_bot_sum += c.bottom;
+                norm_count += 1;
+            }
+        }
+    }
+    let norm_top = if norm_count >= 2 {
+        norm_top_sum / norm_count as f64
+    } else {
+        0.0
+    };
+    let norm_bot = if norm_count >= 2 {
+        norm_bot_sum / norm_count as f64
+    } else {
+        0.0
+    };
+
+    let mut extra_styles = Vec::with_capacity(words.len());
+    let mut any_extra = false;
+    for w in words {
+        let mut flags = 0u8;
+        if w.italic {
+            flags |= STYLE_ITALIC;
+        }
+        if w.strikeout {
+            flags |= STYLE_STRIKEOUT;
+        }
+        if norm_count >= 2
+            && usable_size(line_size)
+            && usable_size(w.size)
+            && w.size <= line_size * 0.78
+            && w.text.chars().any(char::is_alphanumeric)
+        {
+            if w.bottom < norm_bot - 0.18 * line_size && w.top <= norm_top + 0.25 * line_size {
+                flags |= STYLE_SUP;
+            } else if w.top > norm_top + 0.28 * line_size && w.bottom >= norm_bot - 0.05 * line_size
+            {
+                flags |= STYLE_SUB;
+            }
+        }
+        if flags != 0 {
+            any_extra = true;
+        }
+        extra_styles.push(flags);
+    }
+    if !any_extra {
+        extra_styles.clear();
+    }
+
     Line {
         text: words
             .iter()
-            .map(|(w, _)| w.as_str())
+            .map(|w| w.text.as_str())
             .collect::<Vec<_>>()
             .join(" "),
         // An empty cluster cannot occur (`cluster_by` only emits nonempty
@@ -510,13 +588,14 @@ fn line_geometry(
         x1: if x1.is_finite() { x1 } else { 0.0 },
         top: if top.is_finite() { top } else { 0.0 },
         bottom: if bottom.is_finite() { bottom } else { 0.0 },
-        size: modal_size(line_chars),
+        size: line_size,
         bold: if ink > 0 {
             bold as f64 / ink as f64
         } else {
             0.0
         },
-        bold_words: words.iter().map(|(_, b)| *b).collect(),
+        bold_words: words.iter().map(|w| w.bold).collect(),
+        extra_styles,
         hyphenated,
         upright,
         stream_first,
@@ -615,8 +694,12 @@ fn has_degenerate_dot_leader_collision(items: &[(usize, &Char)]) -> bool {
 struct WordSpan {
     text: String,
     bold: bool,
+    italic: bool,
+    strikeout: bool,
     x0: f64,
     x1: f64,
+    top: f64,
+    bottom: f64,
     size: f64,
 }
 
@@ -624,14 +707,22 @@ struct WordSpan {
 /// least half its glyphs are. Half rather than all so one stray roman glyph
 /// inside a bold run (subset fonts do emit those) does not break the run, and
 /// not `any` so a bold opening bracket cannot bold a whole word.
-fn chars_to_words<C: Borrow<Char>>(line_chars: &[C], tol: TextTolerance) -> Vec<(String, bool)> {
+fn chars_to_words<C: Borrow<Char>>(line_chars: &[C], tol: TextTolerance) -> Vec<WordSpan> {
     fn flush(current: &mut Vec<&Char>, words: &mut Vec<WordSpan>) {
         if current.is_empty() {
             return;
         }
-        let bold = current.iter().filter(|c| c.bold).count() * 2 >= current.len();
+        let n = current.len();
+        let bold = current.iter().filter(|c| c.bold).count() * 2 >= n;
+        let italic = current.iter().filter(|c| c.italic).count() * 2 >= n;
+        let strikeout = current.iter().filter(|c| c.strikeout).count() * 2 >= n;
         let x0 = current.first().map_or(0.0, |c| c.x0);
         let x1 = current.last().map_or(0.0, |c| c.x1);
+        let top = current.iter().map(|c| c.top).fold(f64::INFINITY, f64::min);
+        let bottom = current
+            .iter()
+            .map(|c| c.bottom)
+            .fold(f64::NEG_INFINITY, f64::max);
         let size = current
             .iter()
             .map(|c| c.size)
@@ -640,8 +731,12 @@ fn chars_to_words<C: Borrow<Char>>(line_chars: &[C], tol: TextTolerance) -> Vec<
         words.push(WordSpan {
             text: current.iter().map(|c| c.text).collect(),
             bold,
+            italic,
+            strikeout,
             x0,
             x1,
+            top: if top.is_finite() { top } else { 0.0 },
+            bottom: if bottom.is_finite() { bottom } else { 0.0 },
             size,
         });
         current.clear();
@@ -668,9 +763,8 @@ fn chars_to_words<C: Borrow<Char>>(line_chars: &[C], tol: TextTolerance) -> Vec<
     }
     flush(&mut current, &mut spans);
     detrack_spaced_words(&mut spans);
-    let mut words: Vec<(String, bool)> = spans.into_iter().map(|w| (w.text, w.bold)).collect();
-    collapse_spaced_dot_leaders(&mut words);
-    words
+    collapse_spaced_dot_leaders(&mut spans);
+    spans
 }
 
 /// Minimum single-letter tokens required before considering a run for
@@ -871,9 +965,17 @@ fn try_collapse_tracked_run(run: &[WordSpan]) -> Option<(Vec<WordSpan>, bool)> {
 
 fn merge_word_spans(slice: &[WordSpan]) -> WordSpan {
     let text: String = slice.iter().map(|w| w.text.as_str()).collect();
-    let bold = slice.iter().filter(|w| w.bold).count() * 2 >= slice.len();
+    let n = slice.len();
+    let bold = slice.iter().filter(|w| w.bold).count() * 2 >= n;
+    let italic = slice.iter().filter(|w| w.italic).count() * 2 >= n;
+    let strikeout = slice.iter().filter(|w| w.strikeout).count() * 2 >= n;
     let x0 = slice.first().map_or(0.0, |w| w.x0);
     let x1 = slice.last().map_or(0.0, |w| w.x1);
+    let top = slice.iter().map(|w| w.top).fold(f64::INFINITY, f64::min);
+    let bottom = slice
+        .iter()
+        .map(|w| w.bottom)
+        .fold(f64::NEG_INFINITY, f64::max);
     let size = slice
         .iter()
         .map(|w| w.size)
@@ -882,8 +984,12 @@ fn merge_word_spans(slice: &[WordSpan]) -> WordSpan {
     WordSpan {
         text,
         bold,
+        italic,
+        strikeout,
         x0,
         x1,
+        top: if top.is_finite() { top } else { 0.0 },
+        bottom: if bottom.is_finite() { bottom } else { 0.0 },
         size,
     }
 }
@@ -891,14 +997,14 @@ fn merge_word_spans(slice: &[WordSpan]) -> WordSpan {
 /// Collapse runs of 4 or more consecutive single-dot tokens (`". . . ."`)
 /// produced by widely tracked TOC dot leaders into a single `"...."` token
 /// while keeping ordinary ellipses (`". . ."`) intact.
-fn collapse_spaced_dot_leaders(words: &mut Vec<(String, bool)>) {
+fn collapse_spaced_dot_leaders(words: &mut Vec<WordSpan>) {
     if words.len() < 4 {
         return;
     }
     let mut dot_run = 0usize;
     let mut has_leader = false;
-    for (w, _) in words.iter() {
-        if w == "." {
+    for w in words.iter() {
+        if w.text == "." {
             dot_run += 1;
             if dot_run >= 4 {
                 has_leader = true;
@@ -912,18 +1018,17 @@ fn collapse_spaced_dot_leaders(words: &mut Vec<(String, bool)>) {
         return;
     }
     let mut src = std::mem::take(words);
-    let mut out: Vec<(String, bool)> = Vec::with_capacity(src.len());
+    let mut out: Vec<WordSpan> = Vec::with_capacity(src.len());
     while !src.is_empty() {
-        if src[0].0 == "." {
+        if src[0].text == "." {
             let mut j = 1usize;
-            let mut bold_count = usize::from(src[0].1);
-            while j < src.len() && src[j].0 == "." {
-                bold_count += usize::from(src[j].1);
+            while j < src.len() && src[j].text == "." {
                 j += 1;
             }
             if j >= 4 {
+                let merged = merge_word_spans(&src[..j]);
                 src.drain(..j);
-                out.push((".".repeat(j), bold_count * 2 >= j));
+                out.push(merged);
             } else {
                 out.extend(src.drain(..j));
             }

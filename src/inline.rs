@@ -16,7 +16,7 @@
 //! has no italic field to work from.
 
 use crate::geometry::LineSpan;
-use crate::text::Line;
+use crate::text::{Line, STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_SUB, STYLE_SUP};
 use std::borrow::Cow;
 
 /// Join extracted lines, rejoining words split by a line-break hyphen.
@@ -259,61 +259,98 @@ pub(crate) fn words_from(line: &Line, skip_words: usize) -> Cow<'_, str> {
     )
 }
 
-/// The line's text with maximal runs of bold words wrapped in `**`, skipping the
+const STYLE_BOLD_BIT: u8 = 1 << 7;
+
+/// The line's text with maximal runs of styled words wrapped in Markdown/HTML
+/// (`**bold**`, `*italic*`, `~~strikeout~~`, `<sup>`, `<sub>`), skipping the
 /// first `skip_words` words entirely (a list item's marker).
 ///
-/// Falls back to [`words_from`] when:
-/// - the line has no *contrast* -- every word bold, or none. All-bold is not
-///   emphasis: it is a heading (already marked as one, or demoted for a reason
-///   `**` would not fix), or a face the document uses for a whole run, such as
-///   the monospace code blocks in "wikipedia_rust_language.pdf" whose comment
-///   lines PDFium reports at weight 600. Emphasis only means anything against
-///   roman text on the same line.
-/// - the bold flags have gone out of step with the words.
-/// - the line ends in a line-break hyphen -- a closing `**` between "investi-"
-///   and "gate" would stop [`join_lines_with`] rejoining the word, and keeping
-///   the word intact matters more than marking it.
+/// Bold still requires contrast against roman text on the same line so wholly
+/// bold headings/code comments are not wrapped. Italic, strikeout, and
+/// superscript/subscript are emitted whenever present on non-hyphenated lines.
 pub(crate) fn emphasized_from(line: &Line, skip_words: usize) -> Cow<'_, str> {
-    // Escaped up front, so the `**` inserted below is the only unescaped Markdown
-    // in the result. Escaping preserves spaces, so the word count -- and therefore
-    // the pairing with `bold_words` -- is unchanged.
     let escaped = escape_inline(&line.text);
     let words: Vec<&str> = escaped.split(' ').collect();
-    let mut marked = line.bold_words.iter().skip(skip_words);
-    let contrast = marked.any(|b| *b) && line.bold_words.iter().skip(skip_words).any(|b| !*b);
-    if line.hyphenated || line.bold_words.len() != words.len() || !contrast {
+    if line.hyphenated || line.bold_words.len() != words.len() {
         return words_from(line, skip_words);
     }
 
-    let mut out = String::with_capacity(escaped.len() + 8);
+    let bold_contrast = line.bold_words.iter().skip(skip_words).any(|b| *b)
+        && line.bold_words.iter().skip(skip_words).any(|b| !*b);
+    let has_extra = line.extra_styles.len() == words.len()
+        && line.extra_styles.iter().skip(skip_words).any(|&f| f != 0);
+
+    if !bold_contrast && !has_extra {
+        return words_from(line, skip_words);
+    }
+
+    let style_at = |idx: usize| -> u8 {
+        let mut s = if has_extra { line.extra_styles[idx] } else { 0 };
+        if bold_contrast && line.bold_words[idx] {
+            s |= STYLE_BOLD_BIT;
+        }
+        s
+    };
+
+    let mut out = String::with_capacity(escaped.len() + 16);
     let mut i = skip_words;
     while i < words.len() {
-        let is_bold = line.bold_words[i];
+        let st = style_at(i);
         let mut j = i + 1;
-        while j < words.len() && line.bold_words[j] == is_bold {
+        while j < words.len() && style_at(j) == st {
             j += 1;
         }
         if i > skip_words {
             out.push(' ');
         }
-        // Never wrap standalone math/symbol/punctuation runs (e.g., TeX CMSY10
-        // minus signs) in `**...**`. Runs containing at least one alphanumeric
-        // character keep their punctuation inside the emphasis span.
-        let wrap = is_bold
-            && words[i..j]
-                .iter()
-                .any(|w| w.chars().any(char::is_alphanumeric));
-        if wrap {
-            out.push_str("**");
+        let has_alnum = words[i..j]
+            .iter()
+            .any(|w| w.chars().any(char::is_alphanumeric));
+        let eff = if has_alnum { st } else { 0 };
+
+        let is_strike = (eff & STYLE_STRIKEOUT) != 0;
+        let is_sup = (eff & STYLE_SUP) != 0;
+        let is_sub = (eff & STYLE_SUB) != 0 && !is_sup;
+        let is_bold = (eff & STYLE_BOLD_BIT) != 0;
+        let is_italic = (eff & STYLE_ITALIC) != 0;
+
+        if is_strike {
+            out.push_str("~~");
         }
+        if is_sup {
+            out.push_str("<sup>");
+        } else if is_sub {
+            out.push_str("<sub>");
+        }
+        if is_bold && is_italic {
+            out.push_str("***");
+        } else if is_bold {
+            out.push_str("**");
+        } else if is_italic {
+            out.push('*');
+        }
+
         for (k, word) in words[i..j].iter().enumerate() {
             if k > 0 {
                 out.push(' ');
             }
             out.push_str(word);
         }
-        if wrap {
+
+        if is_bold && is_italic {
+            out.push_str("***");
+        } else if is_bold {
             out.push_str("**");
+        } else if is_italic {
+            out.push('*');
+        }
+        if is_sup {
+            out.push_str("</sup>");
+        } else if is_sub {
+            out.push_str("</sub>");
+        }
+        if is_strike {
+            out.push_str("~~");
         }
         i = j;
     }

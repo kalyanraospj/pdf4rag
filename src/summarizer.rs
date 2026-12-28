@@ -73,7 +73,9 @@ Rules:\n\
 
     prompt.push_str("\nOutput strictly using this compact, heading-free layout:\n\n**Visual:** <visual type> — <concise topic or title>\n**Summary:** <1–2 dense, self-contained sentences stating the core finding, trend, or relationship>\n");
     if chart_to_table {
-        prompt.push_str("\n<flat GFM Markdown table ONLY if the visual is a chart, graph, or plot>\n");
+        prompt.push_str(
+            "\n<flat GFM Markdown table ONLY if the visual is a chart, graph, or plot>\n",
+        );
     }
     prompt.push_str(
         "\n**Key Facts:**\n- <exact numbers, units, extrema, comparisons, workflow steps, or critical OCR labels/acronyms>\n\n**Search Terms:** <5–8 comma-separated high-signal domain keywords, entities, acronyms, and synonyms>",
@@ -246,8 +248,7 @@ fn local_table_content_chars(local_table_text: &str) -> usize {
         let t = line.trim();
         let is_sep = !t.is_empty()
             && t.contains('-')
-            && t.chars()
-                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+            && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
         if is_sep {
             continue;
         }
@@ -493,9 +494,7 @@ mod tests {
         assert!(with_table.contains("**Summary:**"));
         assert!(with_table.contains("**Search Terms:**"));
         assert!(with_table.contains("Section: Results"));
-        assert!(
-            with_table.contains("GFM Markdown table") || with_table.contains("Markdown table")
-        );
+        assert!(with_table.contains("GFM Markdown table") || with_table.contains("Markdown table"));
         assert!(with_table.contains('~'));
 
         let no_table = build_figure_prompt(None, false);
@@ -555,7 +554,8 @@ mod tests {
         );
 
         let local_html = "<table><thead><tr><th colspan=\"2\">2024 Results</th></tr></thead><tbody><tr><td>Revenue</td><td>100</td></tr></tbody></table>";
-        let repaired_flat = "| 2024 Results - Metric | 2024 Results - Value |\n| --- | --- |\n| Revenue | 100 |";
+        let repaired_flat =
+            "| 2024 Results - Metric | 2024 Results - Value |\n| --- | --- |\n| Revenue | 100 |";
         assert!(validate_repaired_table(repaired_flat, local_html).is_ok());
     }
 
@@ -580,7 +580,8 @@ mod tests {
                 .map_or(0, |d| d.subsec_nanos())
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let local = "Item | 2023 | 2024\nAlpha Revenue | 100.0 | 125.0\nBeta Operating Cost | 40.0 | 45.0";
+        let local =
+            "Item | 2023 | 2024\nAlpha Revenue | 100.0 | 125.0\nBeta Operating Cost | 40.0 | 45.0";
         let key = "test_poison_key";
 
         // First call returns invalid non-table prose -> must error AND NOT write to cache

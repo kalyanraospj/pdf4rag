@@ -1215,6 +1215,8 @@ fn page_assembled_with_active_figures(
                         angle_deg: 0.0,
                         rotated_bbox: None,
                         bold: c.bold,
+                        italic: c.italic,
+                        strikeout: c.strikeout,
                         forced_word_start: c.forced_word_start,
                         line_break_hyphen: c.line_break_hyphen,
                     }
@@ -2224,7 +2226,8 @@ pub(crate) fn parse_page_local(
                     .then_some((0.0, 0.0, page_width, page_height))
             })
     };
-    let chars = extract_chars_in_box(&text, page_height, visible_box);
+    let mut chars = extract_chars_in_box(&text, page_height, visible_box);
+    mark_strikeout_chars(&mut chars, &geom);
     let style = BodyStyle::from_page(&chars, page_height);
 
     let plain = opts.plain || plain_output();
@@ -2467,7 +2470,9 @@ pub(crate) fn parse_page_local(
                         let (fig_md, image_path) = if opts.write_files {
                             let rel = format!("extracted_assets/{filename}");
                             (
-                                format!("![Extracted Asset from Page {page_num}]({rel})\n\n{token}"),
+                                format!(
+                                    "![Extracted Asset from Page {page_num}]({rel})\n\n{token}"
+                                ),
                                 Some(rel),
                             )
                         } else {
@@ -2539,6 +2544,52 @@ pub(crate) fn parse_page_local(
 pub fn is_scanned_candidate(local: &LocalParse) -> bool {
     local.local_text_len < 80
         && (local.num_tables > 0 || local.num_images > 0 || local.num_figures > 0)
+}
+
+/// Mark upright glyphs whose vertical middle band (`28%..72%` of glyph height)
+/// is crossed horizontally by a thin visible vector rule (`height <= 2.5 pt`,
+/// `width >= 6.0 pt`). Distinguishes strikethrough bars from underlines and
+/// table borders, which sit below the glyph baseline.
+fn mark_strikeout_chars(chars: &mut [Char], geom: &PageGeometry) {
+    let mut rules: Vec<(f64, f64, f64)> = Vec::new(); // (y_mid, x0, x1)
+    for item in geom.lines.iter().chain(geom.rects.iter()) {
+        if item.style.is_invisible() || item.style.is_white_fill() {
+            continue;
+        }
+        let b = item.bbox;
+        let h = (b.bottom - b.top).abs();
+        let w = b.x1 - b.x0;
+        if h <= 2.5 && w >= 6.0 && b.top.is_finite() && b.bottom.is_finite() {
+            rules.push(((b.top + b.bottom) * 0.5, b.x0, b.x1));
+        }
+    }
+    if rules.is_empty() {
+        return;
+    }
+    rules.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    for ch in chars.iter_mut() {
+        if !ch.upright || ch.text.is_whitespace() {
+            continue;
+        }
+        let h = ch.bottom - ch.top;
+        if !h.is_finite() || h < 4.0 {
+            continue;
+        }
+        let band_lo = ch.top + 0.28 * h;
+        let band_hi = ch.top + 0.72 * h;
+        let start = rules.partition_point(|r| r.0 < band_lo);
+        for &(ry, rx0, rx1) in &rules[start..] {
+            if ry > band_hi {
+                break;
+            }
+            let cx = (ch.x0 + ch.x1) * 0.5;
+            if rx0 <= cx && rx1 >= cx && rx0 <= ch.x0 + 1.5 && rx1 >= ch.x1 - 1.5 {
+                ch.strikeout = true;
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

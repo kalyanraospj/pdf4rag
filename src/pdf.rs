@@ -778,6 +778,7 @@ pub fn extract_chars_in_box(
         // so `false` means "no evidence of bold", never "regular"; those
         // documents' headings are carried by font size instead.
         let is_ws = glyph.is_whitespace();
+        let italic = !is_ws && glyph.is_alphanumeric() && ch.font_is_italic();
         let bold = match ch.font_weight() {
             Some(
                 PdfFontWeight::Weight600
@@ -818,6 +819,8 @@ pub fn extract_chars_in_box(
             angle_deg,
             rotated_bbox,
             bold,
+            italic,
+            strikeout: false,
             forced_word_start: pending_word_start,
             line_break_hyphen,
         });

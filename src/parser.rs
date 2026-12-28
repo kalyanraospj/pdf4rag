@@ -789,8 +789,10 @@ fn dispatch_summaries(
         } else {
             crate::summarizer::FIGURE_NO_TABLE_CACHE_TAG
         };
-        let prompt =
-            crate::summarizer::build_figure_prompt(pending.context.as_deref(), pending.chart_to_table);
+        let prompt = crate::summarizer::build_figure_prompt(
+            pending.context.as_deref(),
+            pending.chart_to_table,
+        );
         let cache_key = crate::summarizer::cache_key_for(tag, &bytes, &llm.model, &prompt);
         if let Some(cached) = crate::summarizer::cached_summary(&cache_key) {
             tokens.insert(token, cached);

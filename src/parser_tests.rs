@@ -699,9 +699,11 @@ fn finalize_records_summary_spans_for_stray_headings_in_llm_outputs() {
     const TBL_TOK: &str = "\x00TABLE_REPAIR_1_1\x00";
     let mut draft = Draft::new(page(1), format!("# Real Title\n\n{TOKEN}\n\n{TBL_TOK}"));
     draft.tokens = tokens(&[(TOKEN, "### Stray Figure Heading\nBody")]);
-    let repaired =
-        validate_repaired_table("| # Col | Val |\n| --- | --- |\n| A | 1 |", "Col | Val\nA | 1")
-            .unwrap();
+    let repaired = validate_repaired_table(
+        "| # Col | Val |\n| --- | --- |\n| A | 1 |",
+        "Col | Val\nA | 1",
+    )
+    .unwrap();
     draft.table_repairs.insert(TBL_TOK.into(), repaired);
     let r = finalize(draft);
     assert!(

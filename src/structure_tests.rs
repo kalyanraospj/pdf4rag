@@ -37,6 +37,7 @@ fn mkline(text: &str, x: f64, top: f64, size: f64, bold: f64) -> Line {
         size,
         bold,
         bold_words,
+        extra_styles: Vec::new(),
         hyphenated: false,
         upright: true,
         // Stream order is irrelevant to these tests; every fixture line
@@ -78,6 +79,8 @@ fn ch(text: char, x0: f64, top: f64, size: f64, bold: bool) -> Char {
         angle_deg: 0.0,
         rotated_bbox: None,
         bold,
+        italic: false,
+        strikeout: false,
         forced_word_start: false,
         line_break_hyphen: false,
     }

@@ -1284,6 +1284,7 @@ mod block_tests {
             size,
             bold,
             bold_words: vec![bold >= 0.99; text.split_whitespace().count()],
+            extra_styles: Vec::new(),
             hyphenated: false,
             upright: true,
             stream_first: 0,

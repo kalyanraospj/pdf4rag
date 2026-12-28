@@ -20,6 +20,7 @@ fn mkline(text: &str, x: f64) -> Line {
         size: 12.0,
         bold: 0.0,
         bold_words: text.split(' ').map(|_| false).collect(),
+        extra_styles: Vec::new(),
         hyphenated: false,
         upright: true,
         // Stream order is irrelevant to these tests; every fixture line
