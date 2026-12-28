@@ -1304,6 +1304,45 @@ fn should_repair_table_respects_mode_and_complexity_heuristics() {
         false,
     );
     assert!(should_repair_table(TableRepairMode::Auto, &multiline));
+
+    // Clean small-integer table (e.g. regional counts) must NOT trigger fragmented-cell repair.
+    let small_integers = make_spanned_grid(
+        &[
+            &["Region", "2020", "2021", "2022"],
+            &["North", "4", "2", "4"],
+            &["South", "1", "3", "5"],
+            &["East", "10", "15", "20"],
+            &["Total", "55", "66", "88"],
+        ],
+        false,
+    );
+    assert!(!should_repair_table(TableRepairMode::Auto, &small_integers));
+
+    // Unmerged multi-level spanned header (sparse row 0 in >=3x4 grid) MUST trigger auto repair
+    // even when whole-table emptiness is below 40% and `has_spans` is false.
+    let sparse_header = make_spanned_grid(
+        &[
+            &["", "", "", "", "Training Datasets", "", ""],
+            &["Properties", "", "Instructi", "n", "", "Alignment", ""],
+            &["", "Alpaca", "OpenOrca", "Math-I", "DPO", "Ultra", "Math-A"],
+            &["Samples", "52K", "2.91M", "126K", "12.9K", "60.8K", "126K"],
+            &["Max Used", "52K", "100K", "52K", "12.9K", "60.8K", "20.1K"],
+            &["Open Source", "O", "O", "X", "O", "O", "X"],
+        ],
+        false,
+    );
+    assert!(should_repair_table(TableRepairMode::Auto, &sparse_header));
+
+    // A single blank top-left stub cell (1/4 = 25% empty in row 0) must NOT false-positive.
+    let blank_corner = make_spanned_grid(
+        &[
+            &["", "2022", "2023", "2024"],
+            &["Revenue", "100", "120", "145"],
+            &["Profit", "25", "34", "42"],
+        ],
+        false,
+    );
+    assert!(!should_repair_table(TableRepairMode::Auto, &blank_corner));
 }
 
 #[test]

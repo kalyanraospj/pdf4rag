@@ -825,7 +825,8 @@ fn is_complex_table(spanned: &crate::tables::SpannedTable) -> bool {
     }
 
     let mut nonempty = 0usize;
-    let mut short_cells = 0usize;
+    let mut row0_nonempty = 0usize;
+    let mut short_alpha_cells = 0usize;
     let mut multiline_cells = 0usize;
     for c in &spanned.cells {
         let trimmed = c.text.trim();
@@ -833,8 +834,11 @@ fn is_complex_table(spanned: &crate::tables::SpannedTable) -> bool {
             continue;
         }
         nonempty += 1;
-        if trimmed.chars().count() <= 2 {
-            short_cells += 1;
+        if c.row == 0 {
+            row0_nonempty += 1;
+        }
+        if trimmed.chars().count() <= 2 && trimmed.chars().any(char::is_alphabetic) {
+            short_alpha_cells += 1;
         }
         if trimmed.contains('\n') {
             multiline_cells += 1;
@@ -846,8 +850,15 @@ fn is_complex_table(spanned: &crate::tables::SpannedTable) -> bool {
     if spanned.num_rows >= 3 && spanned.num_cols >= 3 && empty_slots * 10 >= total * 4 {
         return true;
     }
-    // Fragmented >=3-column grid (>=35% non-empty cells <= 2 chars).
-    if spanned.num_cols >= 3 && nonempty > 0 && short_cells * 100 >= nonempty * 35 {
+    // Sparse top header row (>=50% empty slots in >=3x4 grid): catches unmerged multi-level
+    // spanned super-headers (e.g. borderless booktabs tables where `has_spans` is false).
+    let row0_empty = spanned.num_cols.saturating_sub(row0_nonempty);
+    if spanned.num_rows >= 3 && spanned.num_cols >= 4 && row0_empty * 2 >= spanned.num_cols {
+        return true;
+    }
+    // Fragmented >=3-column grid (>=35% non-empty cells are <=2-char alphabetic fragments,
+    // excluding clean small numeric counts/symbols such as "4", "55", "-1", "8%").
+    if spanned.num_cols >= 3 && nonempty > 0 && short_alpha_cells * 100 >= nonempty * 35 {
         return true;
     }
     // Dense embedded newlines (>=40% of non-empty cells in >=2x2 grid).
