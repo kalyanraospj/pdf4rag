@@ -285,6 +285,147 @@ pub fn table_to_markdown_or_html(table: &crate::tables::SpannedTable) -> String 
     }
 }
 
+/// Split one candidate GitHub-Flavored Markdown table row on unescaped `|`
+/// delimiters, unescaping `\|` back to `|` inside cells. Returns `None` when
+/// the line has no unescaped pipe or does not represent a pipe-table row.
+fn split_gfm_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("```") {
+        return None;
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+    let mut unescaped_pipes = 0usize;
+    let mut ended_with_unescaped_pipe = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            current.push('|');
+            ended_with_unescaped_pipe = false;
+        } else if ch == '|' {
+            segments.push(std::mem::take(&mut current));
+            unescaped_pipes += 1;
+            ended_with_unescaped_pipe = true;
+        } else {
+            current.push(ch);
+            ended_with_unescaped_pipe = false;
+        }
+    }
+    segments.push(current);
+
+    if unescaped_pipes == 0 {
+        return None;
+    }
+
+    let leading_pipe = trimmed.starts_with('|');
+    if leading_pipe && !segments.is_empty() {
+        segments.remove(0);
+    }
+    if ended_with_unescaped_pipe && !segments.is_empty() {
+        segments.pop();
+    }
+
+    let cells: Vec<String> = segments
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    if cells.len() >= 2 || (cells.len() == 1 && leading_pipe && ended_with_unescaped_pipe) {
+        Some(cells)
+    } else {
+        None
+    }
+}
+
+/// Return `true` when `cell` matches a GFM separator column (`^:?-{3,}:?$`).
+fn is_gfm_separator_cell(cell: &str) -> bool {
+    let s = cell.trim();
+    let s = s.strip_prefix(':').unwrap_or(s);
+    let s = s.strip_suffix(':').unwrap_or(s);
+    s.len() >= 3 && s.bytes().all(|b| b == b'-')
+}
+
+/// Parse the first valid GitHub-Flavored Markdown table inside `raw` into a
+/// flat [`crate::tables::SpannedTable`] (`has_spans = false`).
+///
+/// Tolerates optional surrounding prose and fenced code blocks (` ```markdown `),
+/// preserves escaped pipes (`\|`), normalizes ragged data rows to the header's
+/// column count, and requires at least one header row plus one non-empty data row.
+pub fn parse_gfm_table(raw: &str) -> Option<crate::tables::SpannedTable> {
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() < 3 {
+        return None;
+    }
+
+    for i in 0..lines.len().saturating_sub(2) {
+        let Some(header) = split_gfm_row(lines[i]) else {
+            continue;
+        };
+        if !header.iter().any(|c| !c.is_empty()) {
+            continue;
+        }
+        let Some(sep) = split_gfm_row(lines[i + 1]) else {
+            continue;
+        };
+        if sep.len() != header.len() || !sep.iter().all(|c| is_gfm_separator_cell(c)) {
+            continue;
+        }
+
+        let num_cols = header.len();
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        rows.push(header);
+
+        let mut has_data_content = false;
+        for &line in &lines[i + 2..] {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("```") {
+                break;
+            }
+            let Some(mut row) = split_gfm_row(line) else {
+                break;
+            };
+            row.resize(num_cols, String::new());
+            if row.iter().any(|c| !c.is_empty()) {
+                has_data_content = true;
+                rows.push(row);
+            }
+        }
+
+        if rows.len() < 2 || !has_data_content {
+            continue;
+        }
+
+        let num_rows = rows.len();
+        let mut cells = Vec::with_capacity(num_rows * num_cols);
+        let mut grid_text = Vec::with_capacity(num_rows);
+        for (r, row) in rows.into_iter().enumerate() {
+            let mut grid_row = Vec::with_capacity(num_cols);
+            for (c, text) in row.into_iter().enumerate() {
+                grid_row.push((!text.is_empty()).then(|| text.clone()));
+                cells.push(crate::tables::SpannedCell {
+                    row: r,
+                    col: c,
+                    rowspan: 1,
+                    colspan: 1,
+                    text,
+                });
+            }
+            grid_text.push(grid_row);
+        }
+
+        return Some(crate::tables::SpannedTable {
+            num_rows,
+            num_cols,
+            cells,
+            has_spans: false,
+            grid_text,
+        });
+    }
+    None
+}
+
 /// Left-justify `s` to `width` characters (Unicode codepoint count), matching
 /// Python's `str.ljust`.
 fn ljust(s: &str, width: usize) -> String {
@@ -536,5 +677,47 @@ mod tests {
             "spacer spans should collapse to GFM:\n{out}"
         );
         assert!(out.contains("Header") && out.contains("Item 1"));
+    }
+
+    #[test]
+    fn parse_gfm_table_parses_clean_and_fenced_tables() {
+        let raw = "```markdown\n| Metric | 2024 - Q1 | 2024 - Q2 |\n| :--- | :---: | ---: |\n| Revenue ($M) | 12.5 | 15.0 |\n| Margin (%) | 40% | 42% |\n```";
+        let t = parse_gfm_table(raw).expect("valid fenced GFM table");
+        assert_eq!((t.num_rows, t.num_cols), (3, 3));
+        assert!(!t.has_spans);
+        assert_eq!(t.grid_text[0][1].as_deref(), Some("2024 - Q1"));
+        assert_eq!(t.grid_text[1][0].as_deref(), Some("Revenue ($M)"));
+        assert_eq!(t.grid_text[2][2].as_deref(), Some("42%"));
+    }
+
+    #[test]
+    fn parse_gfm_table_preserves_escaped_pipes_and_normalizes_ragged_rows() {
+        let raw = "| Key | Expression |\n| --- | --- |\n| A \\| B | x \\| y |\n| OnlyOne |\n";
+        let t = parse_gfm_table(raw).expect("valid escaped pipe table");
+        assert_eq!((t.num_rows, t.num_cols), (3, 2));
+        assert_eq!(t.grid_text[1][0].as_deref(), Some("A | B"));
+        assert_eq!(t.grid_text[1][1].as_deref(), Some("x | y"));
+        assert_eq!(t.grid_text[2][0].as_deref(), Some("OnlyOne"));
+        assert_eq!(t.grid_text[2][1], None);
+    }
+
+    #[test]
+    fn parse_gfm_table_extracts_embedded_chart_table_from_prose() {
+        let raw = "**Visual:** Bar Chart — Sales\n**Summary:** Sales rose.\n\n| Year | Sales ($M) |\n| --- | ---: |\n| 2023 | 10 |\n| 2024 | ~14 |\n\n**Search Terms:** sales, revenue";
+        let t = parse_gfm_table(raw).expect("embedded chart table");
+        assert_eq!((t.num_rows, t.num_cols), (3, 2));
+        assert_eq!(t.grid_text[2][1].as_deref(), Some("~14"));
+    }
+
+    #[test]
+    fn parse_gfm_table_rejects_prose_and_header_only_tables() {
+        for bad in [
+            "No table here at all.",
+            "| A | B |\n| --- | --- |\n",
+            "| A | B |\n| not a sep | --- |\n| 1 | 2 |",
+            "| A | B |\n| --- |\n| 1 | 2 |",
+        ] {
+            assert!(parse_gfm_table(bad).is_none(), "must reject: {bad:?}");
+        }
     }
 }
