@@ -88,7 +88,7 @@ pub use crate::llm::LlmConfig;
 pub use crate::page::{DocumentBlock, LineSpan, TableBlockData};
 pub use crate::parser::{
     parse_pdf, parse_pdf_bytes, resolve_output_paths, JsonDocumentOutput, Metrics, ParseOptions,
-    ParseOutcome,
+    ParseOutcome, TableRepairMode,
 };
 
 pub mod chunking;

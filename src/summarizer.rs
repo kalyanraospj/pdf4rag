@@ -338,7 +338,6 @@ pub(crate) fn summarize_figure_bytes_cached(
 /// # Errors
 ///
 /// When the repair is not cached and the LLM call fails.
-#[expect(dead_code, reason = "wired into worker pipeline in Task 4")]
 pub(crate) fn repair_table_bytes_cached(
     key: &str,
     image_bytes: &[u8],
@@ -359,16 +358,6 @@ pub(crate) fn repair_table_bytes_cached(
     )?;
     publish(key, &raw);
     Ok((raw, false))
-}
-
-/// Backwards-compatible wrapper used prior to context/chart-to-table plumbing.
-pub(crate) fn summarize_bytes_cached(
-    key: &str,
-    image_bytes: &[u8],
-    mime_type: &str,
-    llm: &LlmConfig,
-) -> Result<(String, bool)> {
-    summarize_figure_bytes_cached(key, image_bytes, mime_type, None, true, llm)
 }
 
 /// Write `summary` into the cache under `key`, atomically and best-effort.

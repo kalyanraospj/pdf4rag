@@ -602,3 +602,117 @@ fn normalize_document_headings_without_blocks() {
     assert_eq!(pages[0].1, "# Main Title\n\n## Subsection\n\nBody text");
     assert_eq!(doc_md, "# Main Title\n\n## Subsection\n\nBody text");
 }
+
+#[test]
+fn finalize_populates_figure_text_and_table_for_in_memory_chart() {
+    let mut result = page(1);
+    result.blocks.push(DocumentBlock {
+        page: 1,
+        kind: "figure".into(),
+        bbox: [10.0, 20.0, 200.0, 150.0],
+        text: String::new(),
+        markdown: TOKEN.to_string(), // write_files=false has no ![...](path) prefix
+        level: None,
+        ordered: None,
+        table: None,
+        image_path: None,
+        lines: Vec::new(),
+    });
+    let chart_reply = "**Visual:** Bar Chart — Revenue\n**Summary:** Revenue grew.\n\n| Year | Revenue ($M) |\n| --- | --- |\n| 2023 | 10 |\n| 2024 | 15 |\n\n**Search Terms:** revenue";
+    let mut draft = Draft::new(result, TOKEN.to_string());
+    draft.tokens = tokens(&[(TOKEN, chart_reply)]);
+    let r = finalize(draft);
+    assert!(r.success);
+    assert!(r.blocks[0].text.contains("Revenue grew."));
+    let tbl = r.blocks[0]
+        .table
+        .as_ref()
+        .expect("chart GFM table attached to figure block");
+    assert_eq!((tbl.num_rows, tbl.num_cols), (3, 2));
+}
+
+#[test]
+fn finalize_replaces_repaired_table_and_falls_back_on_invalid_or_missing() {
+    use crate::page::TableBlockData;
+    use crate::summarizer::validate_repaired_table;
+
+    const TBL_TOK: &str = "\x00TABLE_REPAIR_1_1\x00";
+    let local_md = "<table><thead><tr><th colspan=\"2\">2024</th></tr></thead><tbody><tr><td>Q1</td><td>10</td></tr></tbody></table>";
+    let local_tbl = TableBlockData {
+        num_rows: 2,
+        num_cols: 2,
+        rows: vec![
+            vec![Some("2024".into()), None],
+            vec![Some("Q1".into()), Some("10".into())],
+        ],
+        cells: vec![],
+        has_spans: true,
+        html: local_md.into(),
+    };
+    let make_draft = || {
+        let mut result = page(1);
+        result.blocks.push(DocumentBlock {
+            page: 1,
+            kind: "table".into(),
+            bbox: [0.0, 0.0, 100.0, 50.0],
+            text: "2024\nQ1 | 10".into(),
+            markdown: TBL_TOK.into(),
+            level: None,
+            ordered: None,
+            table: Some(local_tbl.clone()),
+            image_path: None,
+            lines: Vec::new(),
+        });
+        let mut d = Draft::new(result, TBL_TOK.into());
+        d.table_fallbacks
+            .insert(TBL_TOK.into(), (local_md.into(), Some(local_tbl.clone())));
+        d
+    };
+
+    // Valid repair updates markdown, text, TableBlockData, and tables_repaired
+    let mut d_ok = make_draft();
+    let repaired = validate_repaired_table(
+        "| Period | Value |\n| --- | --- |\n| 2024 - Q1 | 10 |",
+        "2024\nQ1 | 10",
+    )
+    .unwrap();
+    d_ok.table_repairs.insert(TBL_TOK.into(), repaired);
+    let r_ok = finalize(d_ok);
+    assert_eq!(r_ok.tables_repaired, 1);
+    assert!(r_ok.markdown.contains("2024 - Q1"));
+    assert!(!r_ok.blocks[0].table.as_ref().unwrap().has_spans);
+    assert!(r_ok.blocks[0].text.contains("2024 - Q1"));
+
+    // Missing repair (e.g. worker crashed) restores local table verbatim — no raw NUL token
+    let r_miss = finalize(make_draft());
+    assert_eq!(r_miss.tables_repaired, 0);
+    assert_eq!(r_miss.markdown, local_md);
+    assert!(!r_miss.markdown.contains('\x00'));
+    assert!(r_miss.blocks[0].table.as_ref().unwrap().has_spans);
+    assert_eq!(r_miss.blocks[0].markdown, local_md);
+}
+
+#[test]
+fn finalize_records_summary_spans_for_stray_headings_in_llm_outputs() {
+    use crate::summarizer::validate_repaired_table;
+
+    const TBL_TOK: &str = "\x00TABLE_REPAIR_1_1\x00";
+    let mut draft = Draft::new(page(1), format!("# Real Title\n\n{TOKEN}\n\n{TBL_TOK}"));
+    draft.tokens = tokens(&[(TOKEN, "### Stray Figure Heading\nBody")]);
+    let repaired =
+        validate_repaired_table("| # Col | Val |\n| --- | --- |\n| A | 1 |", "Col | Val\nA | 1")
+            .unwrap();
+    draft.table_repairs.insert(TBL_TOK.into(), repaired);
+    let r = finalize(draft);
+    assert!(
+        !r.summary_spans.is_empty(),
+        "stray heading inside LLM output must be protected in summary_spans"
+    );
+}
+
+#[test]
+fn parse_options_default_enables_auto_table_repair_and_chart_to_table() {
+    let opts = ParseOptions::default();
+    assert_eq!(opts.table_repair, TableRepairMode::Auto);
+    assert!(opts.chart_to_table);
+}

@@ -19,8 +19,10 @@ use crate::highlight::{
     highlight_chunks, highlight_pdf, HighlightOptions, HighlightedPage, PdfSource,
 };
 use crate::llm::{call_vision_fallback, BBoxNorm, LlmConfig};
+pub use crate::page::TableRepairMode;
 use crate::page::{
-    is_scanned_candidate, parse_page_local, DocumentBlock, PageOptions, PageResult, PendingSummary,
+    is_scanned_candidate, parse_page_local, spanned_plain_text, DocumentBlock, PageOptions,
+    PageResult, PendingSummary, PendingTableRepair, TableBlockData,
 };
 use anyhow::{Context, Result};
 use image::DynamicImage;
@@ -68,6 +70,10 @@ pub struct ParseOptions {
     pub write_files: bool,
     /// Collect structured [`DocumentBlock`] metadata (for JSON output, `blocks`, and RAG chunking).
     pub include_blocks: bool,
+    /// Hybrid Vision + local LLM table-to-table repair mode (`off` / `auto` / `all`).
+    pub table_repair: TableRepairMode,
+    /// Automatically extract flat GFM Markdown data tables from chart/graph figures.
+    pub chart_to_table: bool,
 }
 
 /// The same defaults the CLI and the Python binding apply.
@@ -87,6 +93,8 @@ impl Default for ParseOptions {
             plain: false,
             write_files: true,
             include_blocks: true,
+            table_repair: TableRepairMode::Auto,
+            chart_to_table: true,
         }
     }
 }
@@ -187,11 +195,22 @@ fn doc_stem(pdf_path: &Path) -> &str {
 
 /// A network-bound job handed from the PDFium producer thread to an LLM worker.
 enum Job {
-    /// Summarize one already-cropped figure. `key` is sha256 of `bytes`.
+    /// Summarize one cropped figure (with optional chart-to-table extraction).
     Figure {
         key: String,
         bytes: Vec<u8>,
         mime: &'static str,
+        context: Option<String>,
+        chart_to_table: bool,
+    },
+    /// Repair one cropped table using the table image + local extraction context.
+    TableRepair {
+        key: String,
+        page_num: usize,
+        bytes: Vec<u8>,
+        local_markdown: String,
+        local_table_text: String,
+        context: Option<String>,
     },
     /// OCR a whole page whose local parse looked scanned.
     Fallback {
@@ -224,6 +243,11 @@ enum Done {
         key: String,
         text: String,
     },
+    TableRepair {
+        key: String,
+        page_num: usize,
+        outcome: Result<(crate::tables::SpannedTable, String), String>,
+    },
     Fallback {
         draft_idx: usize,
         outcome: FallbackOutcome,
@@ -234,10 +258,14 @@ enum Done {
 /// A page result that is complete except for in-flight network work.
 struct Draft {
     result: PageResult,
-    /// Local markdown, still holding `\x00SUMMARY_..\x00` placeholder tokens.
+    /// Local markdown, still holding `\x00SUMMARY_..\x00` and `\x00TABLE_REPAIR_..\x00` tokens.
     markdown: String,
-    /// Token -> replacement text, for tokens already resolved.
+    /// Token -> replacement text, for figure tokens already resolved.
     tokens: HashMap<String, String>,
+    /// Table-repair token -> `(local_markdown, local_table)` fallback kept verbatim on failure.
+    table_fallbacks: HashMap<String, (String, Option<TableBlockData>)>,
+    /// Table-repair token -> validated `(SpannedTable, canonical_aligned_markdown)`.
+    table_repairs: HashMap<String, (crate::tables::SpannedTable, String)>,
     /// A page OCR job was dispatched (or immediately failed) for this page.
     awaiting_fallback: bool,
     /// Local-parse error to report if the OCR fallback also fails.
@@ -254,6 +282,8 @@ impl Draft {
             result,
             markdown,
             tokens: HashMap::new(),
+            table_fallbacks: HashMap::new(),
+            table_repairs: HashMap::new(),
             awaiting_fallback: false,
             fallback_fatal: None,
             fallback: None,
@@ -328,10 +358,11 @@ fn process_loaded_range(
     let (done_tx, done_rx) = mpsc::channel::<Done>();
 
     let mut drafts: Vec<Draft> = Vec::with_capacity(end.saturating_sub(start) + 1);
-    // sha256 -> every (draft index, token) waiting on that summary. Only this
-    // thread touches it, so the memo needs no lock: a figure repeated across
-    // pages costs one call, fanned out to all its tokens after the join.
+    // sha256 -> every (draft index, token) waiting on that summary or table repair.
+    // Only this thread touches these maps, so no lock is needed: identical assets
+    // repeated across pages cost one call, fanned out to all tokens after the join.
     let mut fanout: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let mut table_fanout: HashMap<String, Vec<(usize, String)>> = HashMap::new();
 
     std::thread::scope(|scope| {
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(concurrency);
@@ -354,7 +385,13 @@ fn process_loaded_range(
                         .recv();
                     let Ok(job) = next else { return };
                     if done_tx
-                        .send(run_job(job, llm, assets_dir, opts.image_summary))
+                        .send(run_job(
+                            job,
+                            llm,
+                            assets_dir,
+                            opts.image_summary,
+                            opts.chart_to_table,
+                        ))
                         .is_err()
                     {
                         return;
@@ -376,8 +413,8 @@ fn process_loaded_range(
             write_files: opts.write_files,
             llm_enabled: llm.is_some(),
             image_summary: opts.image_summary,
-            table_repair: crate::page::TableRepairMode::Off,
-            chart_to_table: true,
+            table_repair: opts.table_repair,
+            chart_to_table: opts.chart_to_table,
         };
 
         for page_num in start..=end {
@@ -502,11 +539,35 @@ fn process_loaded_range(
                 )
             };
 
+            let (table_fallbacks, table_repairs) = if scanned {
+                // Scanned pages are transcribed wholesale by Vision OCR, so
+                // skip paid table-repair calls while keeping local fallbacks in
+                // case OCR fails.
+                let fallbacks = local
+                    .pending_table_repairs
+                    .into_iter()
+                    .map(|p| (p.token, (p.local_markdown, p.local_table)))
+                    .collect();
+                (fallbacks, HashMap::new())
+            } else {
+                dispatch_table_repairs(
+                    local.pending_table_repairs,
+                    draft_idx,
+                    page_num,
+                    opts,
+                    &mut result,
+                    &mut table_fanout,
+                    &job_tx,
+                )
+            };
+
             if scanned {
                 result.used_fallback = true;
                 let (page_w, page_h) = (page.width().value as f64, page.height().value as f64);
                 let mut draft = Draft::new(result, std::mem::take(&mut local.markdown));
                 draft.tokens = tokens;
+                draft.table_fallbacks = table_fallbacks;
+                draft.table_repairs = table_repairs;
                 draft.awaiting_fallback = true;
                 draft.include_blocks = opts.include_blocks;
                 // The figure walk already rendered this page; reuse that bitmap.
@@ -537,6 +598,8 @@ fn process_loaded_range(
             result.heading_styles = std::mem::take(&mut local.heading_styles);
             let mut draft = Draft::new(result, std::mem::take(&mut local.markdown));
             draft.tokens = tokens;
+            draft.table_fallbacks = table_fallbacks;
+            draft.table_repairs = table_repairs;
             draft.include_blocks = opts.include_blocks;
             drafts.push(draft);
         }
@@ -554,6 +617,27 @@ fn process_loaded_range(
                     }
                 }
             }
+            Done::TableRepair {
+                key,
+                page_num,
+                outcome,
+            } => match outcome {
+                Ok(repaired) => {
+                    if let Some(waiting) = table_fanout.get(&key) {
+                        for (idx, token) in waiting {
+                            drafts[*idx]
+                                .table_repairs
+                                .insert(token.clone(), repaired.clone());
+                        }
+                    }
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "[!] table repair fallback on page {page_num}: {}",
+                        crate::llm::redact(&reason)
+                    );
+                }
+            },
             Done::Fallback {
                 draft_idx,
                 outcome,
@@ -562,7 +646,8 @@ fn process_loaded_range(
         }
     }
     // A worker that died without answering would otherwise leave a raw NUL
-    // placeholder in the Markdown.
+    // placeholder in the Markdown. Table repairs restore `table_fallbacks` in
+    // `finalize()`.
     for waiting in fanout.values() {
         for (idx, token) in waiting {
             drafts[*idx]
@@ -577,14 +662,58 @@ fn process_loaded_range(
 
 /// Run one network-bound job. Called on an LLM worker thread, so it must not
 /// touch PDFium.
-fn run_job(job: Job, llm: &LlmConfig, assets_dir: &Path, image_summary: bool) -> Done {
+fn run_job(
+    job: Job,
+    llm: &LlmConfig,
+    assets_dir: &Path,
+    image_summary: bool,
+    chart_to_table: bool,
+) -> Done {
     match job {
-        Job::Figure { key, bytes, mime } => {
-            let text = match crate::summarizer::summarize_bytes_cached(&key, &bytes, mime, llm) {
+        Job::Figure {
+            key,
+            bytes,
+            mime,
+            context,
+            chart_to_table,
+        } => {
+            let text = match crate::summarizer::summarize_figure_bytes_cached(
+                &key,
+                &bytes,
+                mime,
+                context.as_deref(),
+                chart_to_table,
+                llm,
+            ) {
                 Ok((summary, _)) => summary,
                 Err(e) => format!("<!-- Image summarization failed: {e} -->"),
             };
             Done::Figure { key, text }
+        }
+        Job::TableRepair {
+            key,
+            page_num,
+            bytes,
+            local_markdown,
+            local_table_text,
+            context,
+        } => {
+            let outcome = crate::summarizer::repair_table_bytes_cached(
+                &key,
+                &bytes,
+                &local_markdown,
+                context.as_deref(),
+                llm,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|(raw, _)| {
+                crate::summarizer::validate_repaired_table(&raw, &local_table_text)
+            });
+            Done::TableRepair {
+                key,
+                page_num,
+                outcome,
+            }
         }
         Job::Fallback {
             draft_idx,
@@ -602,6 +731,7 @@ fn run_job(job: Job, llm: &LlmConfig, assets_dir: &Path, image_summary: bool) ->
                 page_w,
                 page_h,
                 image_summary,
+                chart_to_table,
             );
             Done::Fallback {
                 draft_idx,
@@ -640,7 +770,14 @@ fn dispatch_summaries(
             continue;
         };
         let bytes = pending.image_bytes.clone();
-        let cache_key = crate::summarizer::cache_key(&bytes, &llm.model);
+        let tag = if pending.chart_to_table {
+            crate::summarizer::FIGURE_CACHE_TAG
+        } else {
+            crate::summarizer::FIGURE_NO_TABLE_CACHE_TAG
+        };
+        let prompt =
+            crate::summarizer::build_figure_prompt(pending.context.as_deref(), pending.chart_to_table);
+        let cache_key = crate::summarizer::cache_key_for(tag, &bytes, &llm.model, &prompt);
         if let Some(cached) = crate::summarizer::cached_summary(&cache_key) {
             tokens.insert(token, cached);
             result.summary_cache_hits += 1;
@@ -655,6 +792,8 @@ fn dispatch_summaries(
                 key: cache_key,
                 bytes,
                 mime: pending.mime,
+                context: pending.context.clone(),
+                chart_to_table: pending.chart_to_table,
             });
         } else {
             // Identical bytes already in flight: one call, many tokens.
@@ -664,21 +803,115 @@ fn dispatch_summaries(
     tokens
 }
 
+type TableFallbackMap = HashMap<String, (String, Option<TableBlockData>)>;
+type TableRepairMap = HashMap<String, (crate::tables::SpannedTable, String)>;
+
+/// Resolve a locally parsed page's pending hybrid table-to-table repair jobs,
+/// returning `(fallbacks, immediately_repaired_from_cache)`.
+fn dispatch_table_repairs(
+    pending: Vec<PendingTableRepair>,
+    draft_idx: usize,
+    page_num: usize,
+    opts: &ParseOptions,
+    result: &mut PageResult,
+    table_fanout: &mut HashMap<String, Vec<(usize, String)>>,
+    job_tx: &mpsc::SyncSender<Job>,
+) -> (TableFallbackMap, TableRepairMap) {
+    let mut fallbacks = HashMap::new();
+    let mut repaired = HashMap::new();
+
+    for item in pending {
+        let token = item.token;
+        fallbacks.insert(
+            token.clone(),
+            (item.local_markdown.clone(), item.local_table),
+        );
+        if opts.table_repair == TableRepairMode::Off {
+            continue;
+        }
+        let Some(llm) = opts.llm.as_ref() else {
+            continue;
+        };
+        let prompt = crate::summarizer::build_table_repair_prompt(
+            &item.local_markdown,
+            item.context.as_deref(),
+        );
+        let cache_key = crate::summarizer::cache_key_for(
+            crate::summarizer::TABLE_REPAIR_CACHE_TAG,
+            &item.image_bytes,
+            &llm.model,
+            &prompt,
+        );
+        if let Some(cached_raw) = crate::summarizer::cached_summary(&cache_key) {
+            result.summary_cache_hits += 1;
+            match crate::summarizer::validate_repaired_table(&cached_raw, &item.local_table_text) {
+                Ok(valid) => {
+                    repaired.insert(token, valid);
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "[!] cached table repair fallback on page {page_num}: {}",
+                        crate::llm::redact(&reason)
+                    );
+                }
+            }
+            continue;
+        }
+        let waiting = table_fanout.entry(cache_key.clone()).or_default();
+        let first = waiting.is_empty();
+        waiting.push((draft_idx, token));
+        if first {
+            result.summary_cache_misses += 1;
+            let _ = job_tx.send(Job::TableRepair {
+                key: cache_key,
+                page_num,
+                bytes: item.image_bytes,
+                local_markdown: item.local_markdown,
+                local_table_text: item.local_table_text,
+                context: item.context,
+            });
+        } else {
+            result.summary_cache_hits += 1;
+        }
+    }
+
+    (fallbacks, repaired)
+}
+
 /// Resolve a draft into its final [`PageResult`], applying the OCR-fallback
-/// precedence rules and substituting every summary token.
+/// precedence rules, substituting figure summaries, and applying validated
+/// table repairs (or restoring local tables verbatim on failure).
 fn finalize(draft: Draft) -> PageResult {
     let Draft {
         mut result,
         markdown,
         tokens,
+        table_fallbacks,
+        table_repairs,
         awaiting_fallback,
         fallback_fatal,
         fallback,
         include_blocks,
     } = draft;
 
+    // Unified token map for Markdown substitution: figure tokens + resolved
+    // table repairs (falling back to local table Markdown on miss/failure).
+    let mut token_map = tokens;
+    for (tok, (local_md, _)) in &table_fallbacks {
+        if let Some((_, repaired_md)) = table_repairs.get(tok) {
+            token_map.insert(tok.clone(), repaired_md.clone());
+        } else {
+            token_map.insert(tok.clone(), local_md.clone());
+        }
+    }
+    for (tok, (_, repaired_md)) in &table_repairs {
+        token_map
+            .entry(tok.clone())
+            .or_insert_with(|| repaired_md.clone());
+    }
+
     if awaiting_fallback {
-        let local_page = || fill_tokens(&markdown, &tokens);
+        let local_page = || fill_tokens(&markdown, &token_map);
         if let Some((_, secs)) = &fallback {
             result.fallback_secs = *secs;
         }
@@ -742,20 +975,46 @@ fn finalize(draft: Draft) -> PageResult {
         return result;
     }
 
-    let (filled, summary_spans) = fill_tokens_with_spans(&markdown, &tokens);
+    let (filled, summary_spans) = fill_tokens_with_spans(&markdown, &token_map);
     result.markdown = filled;
     result.summary_spans = summary_spans;
-    if !tokens.is_empty() {
+    result.tables_repaired = table_repairs.len();
+
+    if !token_map.is_empty() {
         for block in &mut result.blocks {
             if block.markdown.contains("\x00SUMMARY_") {
-                block.markdown = fill_tokens(&block.markdown, &tokens);
+                block.markdown = fill_tokens(&block.markdown, &token_map);
                 if block.kind == "figure" && block.text.is_empty() {
-                    if let Some((_, tail)) = block.markdown.split_once(")\n\n") {
-                        let trimmed = tail.trim();
+                    let candidate = if block.markdown.starts_with("![") {
+                        block
+                            .markdown
+                            .split_once(")\n\n")
+                            .map(|(_, tail)| tail.trim())
+                    } else {
+                        Some(block.markdown.trim())
+                    };
+                    if let Some(trimmed) = candidate {
                         if !trimmed.starts_with("<!--") && !trimmed.is_empty() {
                             block.text = trimmed.to_string();
+                            if block.table.is_none() {
+                                if let Some(spanned) = crate::markdown::parse_gfm_table(trimmed) {
+                                    block.table = Some(TableBlockData::from_spanned(&spanned));
+                                }
+                            }
                         }
                     }
+                }
+            } else if block.markdown.contains("\x00TABLE_REPAIR_") {
+                let tok = block.markdown.trim().to_string();
+                if let Some((spanned, repaired_md)) = table_repairs.get(&tok) {
+                    block.markdown = repaired_md.clone();
+                    block.text = spanned_plain_text(spanned);
+                    block.table = Some(TableBlockData::from_spanned(spanned));
+                } else if let Some((local_md, local_tbl)) = table_fallbacks.get(&tok) {
+                    block.markdown = local_md.clone();
+                    block.table = local_tbl.clone();
+                } else {
+                    block.markdown = fill_tokens(&block.markdown, &token_map);
                 }
             }
         }
@@ -764,8 +1023,24 @@ fn finalize(draft: Draft) -> PageResult {
     result
 }
 
-/// Substitute every `\x00SUMMARY_..\x00` placeholder in a single pass — the
-/// per-token `String::replace` this replaces recopied the whole page per figure.
+/// Find the earliest placeholder token opener (`\x00SUMMARY_` or
+/// `\x00TABLE_REPAIR_`) inside `s`, returning `(byte_offset, prefix_len)`.
+fn find_next_token_opener(s: &str) -> Option<(usize, usize)> {
+    const SUMMARY_OPEN: &str = "\x00SUMMARY_";
+    const TABLE_OPEN: &str = "\x00TABLE_REPAIR_";
+    let a = s.find(SUMMARY_OPEN).map(|p| (p, SUMMARY_OPEN.len()));
+    let b = s.find(TABLE_OPEN).map(|p| (p, TABLE_OPEN.len()));
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Substitute every `\x00SUMMARY_..\x00` and `\x00TABLE_REPAIR_..\x00`
+/// placeholder in a single pass — the per-token `String::replace` this replaces
+/// recopied the whole page per figure.
 ///
 /// Unknown tokens and stray NULs are emitted verbatim: PDFium-extracted text can
 /// contain a NUL, so splitting on it would desynchronize the scan.
@@ -774,28 +1049,27 @@ fn fill_tokens(md: &str, map: &HashMap<String, String>) -> String {
 }
 
 /// Same as [`fill_tokens`], also returning byte ranges `[start, end)` for any
-/// substituted summary that contains Markdown heading openers (`#`), so
-/// document-wide heading normalization skips LLM figure summaries verbatim.
+/// substituted LLM block that contains Markdown heading openers (`#`), so
+/// document-wide heading normalization skips LLM outputs verbatim.
 fn fill_tokens_with_spans(
     md: &str,
     map: &HashMap<String, String>,
 ) -> (String, Vec<(usize, usize)>) {
-    const OPEN: &str = "\x00SUMMARY_";
-    if !md.contains(OPEN) {
+    if find_next_token_opener(md).is_none() {
         return (md.to_string(), Vec::new());
     }
     let mut out = String::with_capacity(md.len());
     let mut spans = Vec::new();
     let mut rest = md;
-    while let Some(pos) = rest.find(OPEN) {
+    while let Some((pos, prefix_len)) = find_next_token_opener(rest) {
         out.push_str(&rest[..pos]);
-        let body = &rest[pos + OPEN.len()..];
+        let body = &rest[pos + prefix_len..];
         let Some(close) = body.find('\x00') else {
             // Unterminated token: nothing left to substitute.
             rest = &rest[pos..];
             break;
         };
-        let token = &rest[pos..pos + OPEN.len() + close + 1];
+        let token = &rest[pos..pos + prefix_len + close + 1];
         match map.get(token) {
             Some(text) => {
                 if text.starts_with('#') || text.contains("\n#") {
@@ -831,6 +1105,10 @@ fn render_page_image(page: &PdfPage, resolution: u32) -> Result<DynamicImage> {
 /// Deliberately PDFium-free so it can run on an LLM worker thread: the PNG
 /// encode (0.6–2 s for a 300 DPI page) happens here rather than serializing on
 /// the producer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors call_vision_fallback's explicit page geometry and option flags"
+)]
 fn page_fallback_from_image(
     page_img: &DynamicImage,
     page_num: usize,
@@ -839,6 +1117,7 @@ fn page_fallback_from_image(
     page_width: f64,
     page_height: f64,
     image_summary: bool,
+    chart_to_table: bool,
 ) -> FallbackOutcome {
     use image::ImageEncoder;
     // Encode full page PNG for the LLM.
@@ -880,7 +1159,7 @@ fn page_fallback_from_image(
         page_width,
         page_height,
         image_summary,
-        true,
+        chart_to_table,
         crop_and_save,
     ) {
         Ok(fb) => FallbackOutcome::Transcribed(fb.markdown, fb.summaries_count),
@@ -898,14 +1177,16 @@ pub struct Metrics {
     pub local_secs: f64,
     /// Summed request-seconds of OCR; exceeds wall time when requests overlap.
     pub fallback_secs: f64,
-    /// Figure summaries served without an LLM call.
+    /// Vision summaries/repairs served without an LLM call.
     pub cache_hits: usize,
-    /// Figure summaries that needed an LLM call.
+    /// Vision summaries/repairs that needed an LLM call.
     pub cache_misses: usize,
     /// Pages that failed; `0` is a clean run.
     pub failures: usize,
     /// Figure summaries on pages that parsed.
     pub total_image_summaries: usize,
+    /// Tables successfully replaced via hybrid LLM table-to-table repair.
+    pub tables_repaired: usize,
 }
 
 /// Structured JSON document export (`--format json` / Python `result.to_json()`).
@@ -1540,6 +1821,7 @@ impl Collector {
         }
         if r.success {
             m.total_image_summaries += r.image_summaries_count;
+            m.tables_repaired += r.tables_repaired;
         } else {
             m.failures += 1;
             eprintln!(
@@ -1626,6 +1908,8 @@ fn run_workers_parallel(
             .arg(opts.resolution.to_string())
             .arg("--llm-concurrency")
             .arg(llm_share.to_string())
+            .arg("--table-repair")
+            .arg(opts.table_repair.as_str())
             // The parent already paid for library discovery (a scan of every
             // Python site-packages plus a test dlopen per candidate). Children
             // honour this verbatim instead of repeating it.
@@ -1634,6 +1918,9 @@ fn run_workers_parallel(
             .stdout(std::process::Stdio::piped());
         if !opts.image_summary {
             cmd.arg("--no-image-summary");
+        }
+        if !opts.chart_to_table {
+            cmd.arg("--no-chart-to-table");
         }
         if opts.include_blocks {
             cmd.arg("--emit-blocks");
@@ -2012,6 +2299,9 @@ fn print_summary(
         "  - Summarized Images (summarize_image called): {}",
         metrics.total_image_summaries
     );
+    if metrics.tables_repaired > 0 {
+        eprintln!("  - Repaired Tables (LLM): {}", metrics.tables_repaired);
+    }
     eprintln!("  - Elapsed Time:    {elapsed:.2} seconds");
     eprintln!("  {}", "-".repeat(46));
     eprintln!("  Latency breakdown (summed worker-seconds):");
@@ -2503,11 +2793,16 @@ fn run_batch_workers_pool(
             .arg(opts.resolution.to_string())
             .arg("--llm-concurrency")
             .arg(share.to_string())
+            .arg("--table-repair")
+            .arg(opts.table_repair.as_str())
             .env("PDFIUM_LIB_PATH", crate::pdfium_lib_path())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
         if !opts.image_summary {
             cmd.arg("--no-image-summary");
+        }
+        if !opts.chart_to_table {
+            cmd.arg("--no-chart-to-table");
         }
         if opts.include_blocks {
             cmd.arg("--emit-blocks");
