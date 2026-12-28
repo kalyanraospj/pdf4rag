@@ -45,6 +45,8 @@ class ParseResult:
     failures: Final[int]
     #: Total figure summaries produced.
     total_image_summaries: Final[int]
+    #: Tables successfully replaced via hybrid Vision + local table-to-table repair.
+    tables_repaired: Final[int]
 
     def chunks(
         self,
@@ -179,15 +181,18 @@ def parse(
     plain: bool = False,
     write_files: bool = True,
     include_blocks: bool = True,
+    table_repair: str = "auto",
+    chart_to_table: bool = True,
 ) -> ParseResult:
     """Parse a PDF into Markdown.
 
     Mirrors the ``pdf4rag`` CLI's behaviour and defaults.
 
-    The LLM (scanned-page OCR fallback, figure summaries) is any
-    OpenAI-compatible Chat Completions API. It is used only when ``base_url``,
-    ``api_key`` and ``model`` all resolve; each falls back to its environment
-    variables, and ``PDF_NO_LLM=1`` switches it off regardless.
+    The LLM (scanned-page OCR fallback, figure/chart summaries, and hybrid
+    table-to-table repair) is any OpenAI-compatible Chat Completions API. It is
+    used only when ``base_url``, ``api_key`` and ``model`` all resolve; each
+    falls back to its environment variables, and ``PDF_NO_LLM=1`` switches it
+    off regardless.
 
     :param input: Path to the PDF.
     :param output: Exact path for the Markdown. Overrides only the Markdown
@@ -210,11 +215,17 @@ def parse(
         ``OPENAI_BASE_URL``.
     :param plain: Emit document content only (no page markers or figure crops).
     :param write_files: Persist Markdown and cropped figure PNGs to disk. When
-        ``False``, no directories or asset files are created.
+        ``False``, no directories or asset files are created; when an LLM is
+        configured, figure and table crops are encoded in memory.
     :param include_blocks: Populate ``result.blocks`` with structured elements.
+    :param table_repair: Hybrid Vision + local table-to-table repair policy:
+        ``"off"``, ``"auto"`` (default: repair complex/spanned/low-confidence
+        tables when an LLM is configured), or ``"all"``.
+    :param chart_to_table: Automatically extract flat GFM Markdown data tables
+        from chart/graph figures during summarization. Defaults to ``True``.
     :raises FileNotFoundError: ``input`` does not exist.
-    :raises ValueError: ``input`` is not a regular file, or ``resolution`` or
-        ``llm_concurrency`` is 0.
+    :raises ValueError: ``input`` is not a regular file, ``resolution`` or
+        ``llm_concurrency`` is 0, or ``table_repair`` is invalid.
     :raises RuntimeError: The document as a whole could not be parsed: no
         working libpdfium, an unreadable PDF, zero pages, an output location that
         cannot be written, or worker processes that cannot start. A page that
@@ -238,6 +249,8 @@ def parse_bytes(
     plain: bool = False,
     write_files: bool = False,
     include_blocks: bool = True,
+    table_repair: str = "auto",
+    chart_to_table: bool = True,
 ) -> ParseResult:
     """Parse an in-memory PDF byte buffer into Markdown, blocks, and RAG chunks.
 
@@ -246,7 +259,7 @@ def parse_bytes(
 
     :param data: Raw PDF file bytes.
     :param name: Virtual filename used to derive the document stem and page IDs.
-    :raises ValueError: ``resolution`` or ``llm_concurrency`` is 0.
+    :raises ValueError: ``resolution`` or ``llm_concurrency`` is 0, or ``table_repair`` is invalid.
     :raises RuntimeError: PDFium could not bind, decode ``data``, or run workers.
     """
     ...
@@ -264,6 +277,8 @@ def parse_batch(
     plain: bool = False,
     write_files: bool = True,
     include_blocks: bool = True,
+    table_repair: str = "auto",
+    chart_to_table: bool = True,
 ) -> list[ParseResult]:
     """Parse multiple PDFs while reusing a single PDFium binding or worker pool.
 
@@ -272,8 +287,8 @@ def parse_batch(
 
     :param inputs: Ordered sequence of PDF paths to parse.
     :raises FileNotFoundError: Any input path does not exist.
-    :raises ValueError: Any input is not a regular file, or ``resolution`` /
-        ``llm_concurrency`` is 0.
+    :raises ValueError: Any input is not a regular file, ``resolution`` /
+        ``llm_concurrency`` is 0, or ``table_repair`` is invalid.
     :raises RuntimeError: Document-level failure on any input or worker pool.
     """
     ...

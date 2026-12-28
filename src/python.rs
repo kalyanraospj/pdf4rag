@@ -23,7 +23,7 @@ use crate::llm::LlmConfig;
 use crate::page::DocumentBlock;
 use crate::parser::{
     self, parse_pdfs_batch, resolve_output_paths_with, BatchJob, ParseOptions, ParseOutcome,
-    DEFAULT_LLM_CONCURRENCY, DEFAULT_RESOLUTION,
+    TableRepairMode, DEFAULT_LLM_CONCURRENCY, DEFAULT_RESOLUTION,
 };
 use pyo3::exceptions::{PyFileNotFoundError, PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -72,6 +72,8 @@ pub struct ParseResult {
     pub failures: usize,
     #[pyo3(get)]
     pub total_image_summaries: usize,
+    #[pyo3(get)]
+    pub tables_repaired: usize,
 }
 
 #[pymethods]
@@ -467,6 +469,7 @@ impl ParseResult {
             cache_misses: usize,
             failures: usize,
             total_image_summaries: usize,
+            tables_repaired: usize,
         }
         #[derive(serde::Serialize)]
         struct PyJsonExport<'a> {
@@ -522,6 +525,7 @@ impl ParseResult {
                 cache_misses: self.cache_misses,
                 failures: self.failures,
                 total_image_summaries: self.total_image_summaries,
+                tables_repaired: self.tables_repaired,
             },
             page_sizes: &self.page_sizes_raw,
             pages: &self.pages_raw,
@@ -891,14 +895,15 @@ fn build_py_result(
         cache_misses: metrics.cache_misses,
         failures: metrics.failures,
         total_image_summaries: metrics.total_image_summaries,
+        tables_repaired: metrics.tables_repaired,
     }
 }
 
 /// Parse a PDF into Markdown, matching the `pdf4rag` CLI's behavior and
 /// defaults (`-i/-o/-w/-r/-m/-k`, `--base-url`, `--output-dir`,
-/// `--no-image-summary`, `--plain`).
+/// `--no-image-summary`, `--table-repair`, `--no-chart-to-table`, `--plain`).
 #[pyfunction]
-#[pyo3(signature = (input, output=None, output_dir=None, workers=None, resolution=None, model=None, api_key=None, image_summary=true, llm_concurrency=None, base_url=None, plain=false, write_files=true, include_blocks=true))]
+#[pyo3(signature = (input, output=None, output_dir=None, workers=None, resolution=None, model=None, api_key=None, image_summary=true, llm_concurrency=None, base_url=None, plain=false, write_files=true, include_blocks=true, table_repair="auto", chart_to_table=true))]
 #[expect(
     clippy::too_many_arguments,
     reason = "one argument per Python keyword argument; the signature is the API"
@@ -918,7 +923,10 @@ fn parse(
     plain: bool,
     write_files: bool,
     include_blocks: bool,
+    table_repair: &str,
+    chart_to_table: bool,
 ) -> PyResult<ParseResult> {
+    let table_repair_mode = TableRepairMode::from_str(table_repair)?;
     let (input_path, output_dir, assets_dir, output_md_path) = resolve_output_paths_with(
         &input,
         output.as_deref(),
@@ -943,6 +951,8 @@ fn parse(
             plain,
             write_files,
             include_blocks,
+            table_repair: table_repair_mode,
+            chart_to_table,
         };
         parser::parse_pdf(&input_path, &output_md_path, &assets_dir, &opts)
     })?;
@@ -958,7 +968,7 @@ fn parse(
 
 /// Parse an in-memory PDF byte buffer into Markdown, structured blocks, and RAG chunks.
 #[pyfunction]
-#[pyo3(signature = (data, name="document.pdf", output=None, output_dir=None, workers=None, resolution=None, model=None, api_key=None, image_summary=true, llm_concurrency=None, base_url=None, plain=false, write_files=false, include_blocks=true))]
+#[pyo3(signature = (data, name="document.pdf", output=None, output_dir=None, workers=None, resolution=None, model=None, api_key=None, image_summary=true, llm_concurrency=None, base_url=None, plain=false, write_files=false, include_blocks=true, table_repair="auto", chart_to_table=true))]
 #[expect(
     clippy::too_many_arguments,
     reason = "matches parse() keyword arguments for consistent Python API"
@@ -979,7 +989,10 @@ fn parse_bytes(
     plain: bool,
     write_files: bool,
     include_blocks: bool,
+    table_repair: &str,
+    chart_to_table: bool,
 ) -> PyResult<ParseResult> {
+    let table_repair_mode = TableRepairMode::from_str(table_repair)?;
     let resolution = resolution.unwrap_or(DEFAULT_RESOLUTION);
     let num_workers = workers.unwrap_or_else(num_cpus::get).max(1);
     let llm_concurrency = llm_concurrency.unwrap_or(DEFAULT_LLM_CONCURRENCY);
@@ -1004,6 +1017,8 @@ fn parse_bytes(
             plain,
             write_files,
             include_blocks,
+            table_repair: table_repair_mode,
+            chart_to_table,
         };
         parser::parse_pdf_bytes(&data, name, &output_md_path, &assets_dir, &opts)
     })?;
@@ -1020,7 +1035,7 @@ fn parse_bytes(
 /// Parse multiple PDFs in one batch, reusing a single PDFium binding (when
 /// `workers=1`) or a single persistent worker subprocess pool (when `workers>1`).
 #[pyfunction]
-#[pyo3(signature = (inputs, output_dir=None, workers=None, resolution=None, model=None, api_key=None, image_summary=true, llm_concurrency=None, base_url=None, plain=false, write_files=true, include_blocks=true))]
+#[pyo3(signature = (inputs, output_dir=None, workers=None, resolution=None, model=None, api_key=None, image_summary=true, llm_concurrency=None, base_url=None, plain=false, write_files=true, include_blocks=true, table_repair="auto", chart_to_table=true))]
 #[expect(
     clippy::too_many_arguments,
     reason = "matches parse() keyword arguments for consistent Python API"
@@ -1039,7 +1054,10 @@ fn parse_batch(
     plain: bool,
     write_files: bool,
     include_blocks: bool,
+    table_repair: &str,
+    chart_to_table: bool,
 ) -> PyResult<Vec<ParseResult>> {
+    let table_repair_mode = TableRepairMode::from_str(table_repair)?;
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1083,6 +1101,8 @@ fn parse_batch(
             plain,
             write_files,
             include_blocks,
+            table_repair: table_repair_mode,
+            chart_to_table,
         };
         let jobs: Vec<BatchJob<'_>> = resolved
             .iter()

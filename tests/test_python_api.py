@@ -370,3 +370,214 @@ def test_highlight_chunk_bytes_crop_save_and_cli(tmp_path: Path) -> None:
         p2_pngs = list(cli_hl_p2.glob("*.png"))
         assert len(p2_pngs) >= 1
         assert all("_page_2.png" in p.name for p in p2_pngs)
+
+
+def _make_chart_and_spanned_table_pdf(path: Path) -> Path:
+    """Create a synthetic PDF containing a vector bar chart and a spanned ruled table."""
+    c = canvas.Canvas(str(path), pagesize=letter, invariant=1)
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(72, 740, "Q4 Performance Summary")
+
+    # Vector bar chart (3 filled bars) + caption directly underneath
+    c.setFillColorRGB(0.2, 0.4, 0.7)
+    c.rect(72, 560, 35, 110, fill=1, stroke=1)
+    c.rect(122, 560, 35, 80, fill=1, stroke=1)
+    c.rect(172, 560, 35, 130, fill=1, stroke=1)
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont("Helvetica", 10)
+    c.drawString(72, 540, "Figure 1: Regional sales growth across 2023-2024.")
+
+    # Ruled table with a colspan=2 top header (row 0 omits interior vertical rule at x=290)
+    # Rows (PDF bottom-up y): top=480, row0_bot=455, row1_bot=430, row2_bot=405
+    xs = [72, 180, 290, 400]
+    ys = [480, 455, 430, 405]
+    c.setLineWidth(1.0)
+    for y in ys:
+        c.line(xs[0], y, xs[-1], y)
+    # Outer verticals + first divider span all 3 rows; second divider starts below row 0 -> colspan=2
+    c.line(xs[0], ys[0], xs[0], ys[-1])
+    c.line(xs[1], ys[0], xs[1], ys[-1])
+    c.line(xs[2], ys[1], xs[2], ys[-1])
+    c.line(xs[3], ys[0], xs[3], ys[-1])
+
+    c.drawString(80, 463, "Metric")
+    c.drawString(250, 463, "2024")
+    c.drawString(80, 438, "Segment")
+    c.drawString(190, 438, "Q1")
+    c.drawString(300, 438, "Q2")
+    c.drawString(80, 413, "Enterprise")
+    c.drawString(190, 413, "120.5")
+    c.drawString(300, 413, "145.0")
+
+    c.showPage()
+    c.save()
+    return path
+
+
+def test_llm_table_repair_and_chart_to_table_kwargs_and_validation(tmp_path: Path) -> None:
+    pdf = _make_sample_pdf(tmp_path / "llm_opts.pdf", "Report", "Body text.")
+
+    res = pdf4rag.parse(
+        pdf,
+        output_dir=tmp_path / "out",
+        workers=1,
+        table_repair="off",
+        chart_to_table=False,
+    )
+    assert res.tables_repaired == 0
+    payload = json.loads(res.to_json())
+    assert payload["metrics"]["tables_repaired"] == 0
+
+    mem = pdf4rag.parse_bytes(
+        pdf.read_bytes(),
+        name="llm_opts.pdf",
+        workers=1,
+        table_repair="auto",
+        chart_to_table=True,
+    )
+    assert mem.tables_repaired == 0
+
+    batch = pdf4rag.parse_batch(
+        [pdf],
+        workers=1,
+        write_files=False,
+        table_repair="all",
+        chart_to_table=False,
+    )
+    assert batch[0].tables_repaired == 0
+
+    with pytest.raises(ValueError):
+        pdf4rag.parse(pdf, table_repair="invalid-mode")
+    with pytest.raises(ValueError):
+        pdf4rag.parse_bytes(pdf.read_bytes(), table_repair="invalid-mode")
+    with pytest.raises(ValueError):
+        pdf4rag.parse_batch([pdf], table_repair="invalid-mode")
+
+
+def test_llm_chart_to_table_and_hybrid_table_repair_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.server
+    import socket
+    import threading
+    import uuid
+
+    monkeypatch.delenv("PDF_NO_LLM", raising=False)
+    pdf = _make_chart_and_spanned_table_pdf(tmp_path / "chart_and_table.pdf")
+    pdf_bytes = pdf.read_bytes()
+
+    mode = {"fail_table": False}
+    seen_prompts: list[str] = []
+
+    class StubHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            text_prompt = body["messages"][0]["content"][0]["text"]
+            seen_prompts.append(text_prompt)
+
+            if "table-reconstruction assistant" in text_prompt:
+                if mode["fail_table"]:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"internal error")
+                    return
+                content = (
+                    "| Segment | 2024 - Q1 | 2024 - Q2 |\n"
+                    "| --- | ---: | ---: |\n"
+                    "| Enterprise | 120.5 | 145.0 |\n"
+                )
+            else:
+                content = (
+                    "**Visual:** Bar Chart — Regional Sales Growth\n"
+                    "**Summary:** Regional sales rose from 80 to 130 across the measured periods.\n\n"
+                    "| Period | Sales ($M) |\n"
+                    "| --- | ---: |\n"
+                    "| P1 | ~110 |\n"
+                    "| P2 | ~80 |\n"
+                    "| P3 | ~130 |\n\n"
+                    "**Key Facts:**\n"
+                    "- Peak value reaches ~130 $M in P3.\n\n"
+                    "**Search Terms:** regional sales, growth, quarterly revenue"
+                )
+
+            payload = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", 0), StubHandler)
+    except PermissionError:
+        pytest.skip("loopback TCP socket blocked by sandbox")
+
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                pass
+        except OSError:
+            pytest.skip("loopback TCP connect blocked by sandbox")
+
+        base_url = f"http://127.0.0.1:{port}/v1"
+        out_dir = tmp_path / "zero_disk_out"
+        res = pdf4rag.parse_bytes(
+            pdf_bytes,
+            name="chart_and_table.pdf",
+            output_dir=out_dir,
+            workers=1,
+            base_url=base_url,
+            api_key="test-key-1234",
+            model=f"mock-ok-{uuid.uuid4().hex[:8]}",
+            write_files=False,
+            table_repair="auto",
+            chart_to_table=True,
+        )
+        assert res.failures == 0
+        assert res.tables_repaired == 1
+        assert "2024 - Q1" in res.markdown
+        assert "**Visual:** Bar Chart" in res.markdown
+        assert "### 1." not in res.markdown
+        assert not (out_dir / "extracted_assets").exists()
+
+        fig_blocks = [b for b in res.blocks if b["kind"] == "figure"]
+        assert fig_blocks, f"expected figure block, got {res.blocks}"
+        assert fig_blocks[0]["text"].startswith("**Visual:**")
+        assert fig_blocks[0].get("table") is not None
+        assert fig_blocks[0]["table"]["num_rows"] == 4
+
+        tbl_blocks = [b for b in res.blocks if b["kind"] == "table"]
+        assert tbl_blocks, f"expected table block, got {res.blocks}"
+        assert tbl_blocks[0]["table"]["has_spans"] is False
+        assert "2024 - Q1" in tbl_blocks[0]["markdown"]
+        assert any("Q4 Performance Summary" in p for p in seen_prompts)
+
+        # Fallback path: table repair HTTP 500 must restore original local table cleanly
+        mode["fail_table"] = True
+        res_fb = pdf4rag.parse_bytes(
+            pdf_bytes,
+            name="chart_and_table.pdf",
+            output_dir=out_dir,
+            workers=1,
+            base_url=base_url,
+            api_key="test-key-1234",
+            model=f"mock-fail-{uuid.uuid4().hex[:8]}",
+            write_files=False,
+            table_repair="auto",
+            chart_to_table=True,
+        )
+        assert res_fb.failures == 0
+        assert res_fb.tables_repaired == 0
+        assert "Enterprise" in res_fb.markdown
+        assert "\x00" not in res_fb.markdown
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
