@@ -62,7 +62,12 @@ embed-pdfium = []
 python = ["dep:pyo3", "pyo3/extension-module"]
 
 [dependencies]
-pdfium-render = "0.8"
+# Pin the PDFium ABI floor (`pdfium_7543`, matching pdfium-render 0.8's default)
+# instead of `pdfium_latest` (`pdfium_8179`): `pdfium-render` eagerly binds every
+# symbol for its enabled ABI feature at `bind_to_library()` time, and both the
+# vendored `vendor/libpdfium.so` (build 7920) and older `pypdfium2` installs lack
+# symbols added in build 8125+.
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7543", "image_latest", "thread_safe"] }
 pyo3 = { version = "0.30", features = ["abi3-py39"], optional = true }
 image = "0.25"
 clap = { version = "4", features = ["derive"] }
