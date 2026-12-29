@@ -2148,10 +2148,10 @@ fn render_page_once<'a>(
     // skips a white fill of the whole page bitmap -- and it is not: the clip
     // stops PDFium *painting* outside the content, but the crop's background
     // is the cleared colour. The fill is load-bearing.
-    match page.render_with_config(&cfg) {
-        Ok(bmp) => {
+    match page.render_with_config(&cfg).and_then(|bmp| bmp.as_image()) {
+        Ok(img) => {
             *clipped_slot = is_clipped;
-            Ok(bitmap_slot.insert(bmp.as_image()))
+            Ok(bitmap_slot.insert(img))
         }
         Err(e) => Err(format!("{e:?}")),
     }

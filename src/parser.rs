@@ -344,7 +344,7 @@ fn process_loaded_range(
 ) -> Vec<PageResult> {
     let llm = opts.llm.as_ref();
     let pages = doc.pages();
-    let total = pages.len() as usize;
+    let total = usize::try_from(pages.len()).unwrap_or(0);
     // Asked once per document, not per page: see `PageOptions::has_form_data`.
     let has_form_data = doc.form().is_some();
 
@@ -430,12 +430,15 @@ fn process_loaded_range(
                 ));
                 continue;
             }
-            // PDFium indexes pages as u16; say so instead of wrapping silently.
-            let Ok(page_index) = u16::try_from(page_num - 1) else {
+            // PDFium indexes pages as `PdfPageIndex` (i32); say so instead of wrapping silently.
+            let Ok(page_index) = PdfPageIndex::try_from(page_num - 1) else {
                 drafts.push(Draft::new(
                     PageResult::failure(
                         page_num,
-                        format!("Page {page_num} exceeds PDFium's 65535-page addressing limit."),
+                        format!(
+                            "Page {page_num} exceeds PDFium's {}-page addressing limit.",
+                            PdfPageIndex::MAX
+                        ),
                     ),
                     String::new(),
                 ));
@@ -1112,7 +1115,9 @@ fn render_page_image(page: &PdfPage, resolution: u32) -> Result<DynamicImage> {
     let bitmap = page
         .render_with_config(&cfg)
         .map_err(|e| anyhow::anyhow!("render page: {e:?}"))?;
-    Ok(bitmap.as_image())
+    bitmap
+        .as_image()
+        .map_err(|e| anyhow::anyhow!("decode page bitmap: {e:?}"))
 }
 
 /// Run the LLM vision OCR fallback over an already-rendered page image,
@@ -1396,7 +1401,7 @@ pub fn parse_pdf_bytes(
     let doc = pdfium
         .load_pdf_from_byte_slice(bytes, None)
         .map_err(|e| Error::Pdfium(format!("open pdf bytes: {e:?}")))?;
-    let total_pages = doc.pages().len() as usize;
+    let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
     if total_pages == 0 {
         return Err(Error::EmptyDocument(doc_path.to_path_buf()));
     }
@@ -1483,7 +1488,7 @@ pub fn parse_pdf(
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| Error::Pdfium(format!("open pdf: {e:?}")))?;
-    let total_pages = doc.pages().len() as usize;
+    let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
     if total_pages == 0 {
         return Err(Error::EmptyDocument(pdf_path.to_path_buf()));
     }
@@ -2621,7 +2626,7 @@ pub fn parse_pdfs_batch(
                 let doc = pdfium
                     .load_pdf_from_file(job.pdf_path, None)
                     .map_err(|e| Error::Pdfium(format!("open pdf: {e:?}")))?;
-                let total_pages = doc.pages().len() as usize;
+                let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
                 if total_pages == 0 {
                     return Err(Error::EmptyDocument(job.pdf_path.to_path_buf()));
                 }
@@ -2663,7 +2668,7 @@ pub fn parse_pdfs_batch(
                 continue;
             }
         };
-        let total_pages = doc.pages().len() as usize;
+        let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
         if total_pages == 0 {
             outcomes[job_idx] = Some(Err(Error::EmptyDocument(job.pdf_path.to_path_buf())));
             job_states.push(None);

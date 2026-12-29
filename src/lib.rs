@@ -145,7 +145,7 @@ include!(concat!(env!("OUT_DIR"), "/embedded_pdfium.rs"));
 ///    machine's Python environments (active virtualenv/conda prefix, `~/anaconda3`,
 ///    `~/miniconda3`, `~/.local`, system `site-packages`, …). Each candidate is
 ///    **test-bound** and the newest one that actually loads is chosen — important
-///    because older PDFium builds lack symbols pdfium-render 0.8 requires and
+///    because older PDFium builds lack symbols pdfium-render 0.9 requires and
 ///    fail to bind.
 /// 3. Bare platform name (`libpdfium.so`), letting the system loader search
 ///    `LD_LIBRARY_PATH` / ldconfig.
