@@ -314,15 +314,14 @@ pub fn process_page_range(
     assets_dir: &Path,
     opts: &ParseOptions,
 ) -> Vec<PageResult> {
-    let bindings = match Pdfium::bind_to_library(crate::pdfium_lib_path()) {
-        Ok(b) => b,
+    let pdfium = match crate::open_pdfium() {
+        Ok(p) => p,
         Err(e) => {
             return (start..=end)
                 .map(|p| PageResult::failure(p, format!("bind libpdfium: {e:?}")))
                 .collect()
         }
     };
-    let pdfium = Pdfium::new(bindings);
     let doc = match pdfium.load_pdf_from_file(pdf_path, None) {
         Ok(d) => d,
         Err(e) => {
@@ -1395,9 +1394,8 @@ pub fn parse_pdf_bytes(
     let effective_plain = opts.plain || crate::page::plain_output();
     let doc_path = Path::new(doc_name);
 
-    let bindings = Pdfium::bind_to_library(crate::pdfium_lib_path())
-        .map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
-    let pdfium = Pdfium::new(bindings);
+    let pdfium =
+        crate::open_pdfium().map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
     let doc = pdfium
         .load_pdf_from_byte_slice(bytes, None)
         .map_err(|e| Error::Pdfium(format!("open pdf bytes: {e:?}")))?;
@@ -1482,9 +1480,8 @@ pub fn parse_pdf(
 
     // Open once: count pages, and keep `doc` alive so single-slice parses do
     // not bind libpdfium or load the PDF a second time.
-    let bindings = Pdfium::bind_to_library(crate::pdfium_lib_path())
-        .map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
-    let pdfium = Pdfium::new(bindings);
+    let pdfium =
+        crate::open_pdfium().map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| Error::Pdfium(format!("open pdf: {e:?}")))?;
@@ -2457,9 +2454,8 @@ pub fn run_persistent_worker_loop(
 ) -> Result<(), Error> {
     use std::io::{BufRead, Write};
 
-    let bindings = Pdfium::bind_to_library(crate::pdfium_lib_path())
-        .map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
-    let pdfium = Pdfium::new(bindings);
+    let pdfium =
+        crate::open_pdfium().map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| Error::Pdfium(format!("open pdf: {e:?}")))?;
@@ -2498,9 +2494,8 @@ pub fn run_persistent_worker_loop(
 pub fn run_batch_worker_loop(opts: &ParseOptions) -> Result<(), Error> {
     use std::io::{BufRead, Write};
 
-    let bindings = Pdfium::bind_to_library(crate::pdfium_lib_path())
-        .map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
-    let pdfium = Pdfium::new(bindings);
+    let pdfium =
+        crate::open_pdfium().map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
     let mut cached: Option<(PathBuf, PdfDocument<'_>)> = None;
 
     let stdin = std::io::stdin();
@@ -2603,8 +2598,8 @@ pub fn parse_pdfs_batch(
         )];
     }
 
-    let bindings = match Pdfium::bind_to_library(crate::pdfium_lib_path()) {
-        Ok(b) => b,
+    let pdfium = match crate::open_pdfium() {
+        Ok(p) => p,
         Err(e) => {
             let msg = format!("bind libpdfium: {e:?}");
             return jobs
@@ -2613,7 +2608,6 @@ pub fn parse_pdfs_batch(
                 .collect();
         }
     };
-    let pdfium = Pdfium::new(bindings);
     let effective_plain = opts.plain || crate::page::plain_output();
 
     // Inspect page counts once using a single PDFium binding. If single-worker,

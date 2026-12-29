@@ -484,9 +484,8 @@ pub fn highlight_chunks(
         return Ok(vec![Vec::new(); span_groups.len()]);
     }
 
-    let bindings = Pdfium::bind_to_library(crate::pdfium_lib_path())
-        .map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
-    let pdfium = Pdfium::new(bindings);
+    let pdfium =
+        crate::open_pdfium().map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
     let doc = open_pdf_for_highlight(&pdfium, source)?;
     let has_form_data = doc.form().is_some();
 
