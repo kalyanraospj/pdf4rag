@@ -145,7 +145,7 @@ include!(concat!(env!("OUT_DIR"), "/embedded_pdfium.rs"));
 ///    machine's Python environments (active virtualenv/conda prefix, `~/anaconda3`,
 ///    `~/miniconda3`, `~/.local`, system `site-packages`, …). Each candidate is
 ///    **test-bound** and the newest one that actually loads is chosen — important
-///    because older PDFium builds lack symbols pdfium-render 0.8 requires and
+///    because older PDFium builds lack symbols pdfium-render 0.9 requires and
 ///    fail to bind.
 /// 3. Bare platform name (`libpdfium.so`), letting the system loader search
 ///    `LD_LIBRARY_PATH` / ldconfig.
@@ -155,6 +155,28 @@ include!(concat!(env!("OUT_DIR"), "/embedded_pdfium.rs"));
 pub fn pdfium_lib_path() -> String {
     static RESOLVED: OnceLock<String> = OnceLock::new();
     RESOLVED.get_or_init(resolve_pdfium_lib).clone()
+}
+
+/// Create a [`pdfium_render::prelude::Pdfium`] handle bound to
+/// [`pdfium_lib_path`], reusing the process-global bindings `pdfium-render` 0.9
+/// caches after the first bind.
+///
+/// Serialized so concurrent first callers cannot race between
+/// `Pdfium::bind_to_library` and `Pdfium::new`.
+pub(crate) fn open_pdfium(
+) -> Result<pdfium_render::prelude::Pdfium, pdfium_render::prelude::PdfiumError> {
+    use pdfium_render::prelude::{Pdfium, PdfiumError};
+
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    match Pdfium::bind_to_library(pdfium_lib_path()) {
+        Ok(bindings) => Ok(Pdfium::new(bindings)),
+        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
+        Err(e) => Err(e),
+    }
 }
 
 /// One place a working libpdfium might come from.
@@ -213,7 +235,10 @@ fn resolve_pdfium_lib() -> String {
         // Keep the actual error. Discarding it made a missing symbol (an old
         // PDFium build) and a `noexec` mount indistinguishable to the user.
         match pdfium_render::prelude::Pdfium::bind_to_library(&path) {
-            Ok(_) => return path,
+            Ok(_)
+            | Err(pdfium_render::prelude::PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
+                return path;
+            }
             Err(e) => failures.push(format!("{path} (build {build}): {e:?}")),
         }
     }
@@ -221,7 +246,10 @@ fn resolve_pdfium_lib() -> String {
     // 3. System loader (an installed library on LD_LIBRARY_PATH / DYLD_LIBRARY_PATH / PATH).
     let sys_name = pdfium_lib_filename();
     match pdfium_render::prelude::Pdfium::bind_to_library(sys_name) {
-        Ok(_) => return sys_name.to_string(),
+        Ok(_)
+        | Err(pdfium_render::prelude::PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
+            return sys_name.to_string();
+        }
         Err(e) => failures.push(format!("{sys_name} (system loader): {e:?}")),
     }
 
@@ -660,5 +688,27 @@ mod tests {
         } else {
             assert_eq!(name, "libpdfium.so");
         }
+    }
+
+    /// Regression test for pdfium-render 0.9's process-global bindings singleton:
+    /// opening, dropping, re-opening, and overlapping `Pdfium` handles in the
+    /// same process must reuse the cached bindings instead of failing with
+    /// `PdfiumLibraryBindingsAlreadyInitialized`.
+    #[test]
+    fn open_pdfium_reuses_global_bindings_across_calls() {
+        let has_pdfium = cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "embed-pdfium"
+        )) || std::env::var_os("PDFIUM_LIB_PATH").is_some();
+        if !has_pdfium {
+            return;
+        }
+        let first = open_pdfium().expect("first open_pdfium");
+        drop(first);
+        let second = open_pdfium().expect("second open_pdfium after drop");
+        let third = open_pdfium().expect("overlapping open_pdfium while second is alive");
+        drop(third);
+        drop(second);
     }
 }

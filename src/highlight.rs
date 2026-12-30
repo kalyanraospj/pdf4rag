@@ -352,7 +352,7 @@ fn render_page_highlights(
     page_spans: &[&HighlightSpan],
     opts: &HighlightOptions,
 ) -> Result<HighlightedPage, Error> {
-    let total_pages = doc.pages().len() as usize;
+    let total_pages = usize::try_from(doc.pages().len()).unwrap_or(0);
     if page_num == 0 || page_num > total_pages {
         return Err(Error::InvalidOption(format!(
             "highlight page {page_num} exceeds document page count {total_pages}"
@@ -360,7 +360,11 @@ fn render_page_highlights(
     }
     let scale = opts.dpi as f32 / PDF_POINTS_PER_INCH as f32;
     let scale_f64 = scale as f64;
-    let page_index = (page_num - 1) as u16;
+    let page_index = PdfPageIndex::try_from(page_num - 1).map_err(|_| {
+        Error::InvalidOption(format!(
+            "highlight page {page_num} exceeds PDFium's page addressing limit"
+        ))
+    })?;
     let page = doc
         .pages()
         .get(page_index)
@@ -404,7 +408,10 @@ fn render_page_highlights(
     let bitmap = page
         .render_with_config(&render_cfg)
         .map_err(|e| Error::Pdfium(format!("render page {page_num}: {e:?}")))?;
-    let mut rgba = bitmap.as_image().to_rgba8();
+    let mut rgba = bitmap
+        .as_image()
+        .map_err(|e| Error::Pdfium(format!("decode page {page_num} bitmap: {e:?}")))?
+        .to_rgba8();
     drop(bitmap);
 
     let clamped_rects: Vec<(u32, u32, u32, u32)> = rects_px
@@ -477,9 +484,8 @@ pub fn highlight_chunks(
         return Ok(vec![Vec::new(); span_groups.len()]);
     }
 
-    let bindings = Pdfium::bind_to_library(crate::pdfium_lib_path())
-        .map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
-    let pdfium = Pdfium::new(bindings);
+    let pdfium =
+        crate::open_pdfium().map_err(|e| Error::Pdfium(format!("bind libpdfium: {e:?}")))?;
     let doc = open_pdf_for_highlight(&pdfium, source)?;
     let has_form_data = doc.form().is_some();
 
