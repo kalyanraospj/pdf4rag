@@ -30,7 +30,7 @@
 
 use crate::geometry::{BBox, LineSpan};
 use crate::inline::{
-    defuse_block_openers, emphasized_from, escape_inline, join_lines, join_lines_tracked,
+    defuse_block_openers, emphasized_from_with_rich, escape_inline, join_lines, join_lines_tracked,
     join_lines_with,
 };
 use crate::lists::{self, Marker, Segment};
@@ -739,9 +739,21 @@ fn adjust_line_spans(raw: &str, spans: Vec<LineSpan>, final_text: &str) -> Vec<L
 
 /// Extract structured prose blocks alongside compact [`HeadingStyleMeta`] for
 /// every emitted heading (in reading order).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn lines_to_blocks_with_styles(
     lines: &[Line],
     style: BodyStyle,
+) -> (Vec<ProseBlock>, Vec<HeadingStyleMeta>) {
+    lines_to_blocks_with_options(lines, style, true)
+}
+
+/// Same as [`lines_to_blocks_with_styles`], with `rich_inline` controlling
+/// whether extra inline styles (`*italic*`, `~~strikeout~~`, `<sup>`, `<sub>`)
+/// are emitted on prose lines.
+pub(crate) fn lines_to_blocks_with_options(
+    lines: &[Line],
+    style: BodyStyle,
+    rich_inline: bool,
 ) -> (Vec<ProseBlock>, Vec<HeadingStyleMeta>) {
     if !structure_enabled() || !usable_size(style.size) {
         let (joined, raw_spans) = join_lines_tracked(lines);
@@ -774,7 +786,7 @@ pub(crate) fn lines_to_blocks_with_styles(
     let mut out = Vec::with_capacity(blocks.len());
     let mut heading_styles = Vec::new();
     for b in &blocks {
-        let Some(markdown) = render(lines, b) else {
+        let Some(markdown) = render(lines, b, rich_inline) else {
             continue;
         };
         let range = &lines[b.start..=b.end];
@@ -847,7 +859,7 @@ pub fn lines_to_markdown(lines: &[Line], style: BodyStyle) -> String {
 
     let rendered: Vec<(bool, String)> = blocks
         .iter()
-        .filter_map(|b| render(lines, b).map(|md| (matches!(b.kind, Kind::Item { .. }), md)))
+        .filter_map(|b| render(lines, b, true).map(|md| (matches!(b.kind, Kind::Item { .. }), md)))
         .collect();
     let mut out = String::new();
     for (i, (is_item, md)) in rendered.iter().enumerate() {
@@ -1211,13 +1223,17 @@ fn split_paragraphs(
 
 /// Per-line renderer for a body block: runs of bold words become `**...**`, and
 /// `skip_first` drops a list item's marker word from the first line.
-/// [`emphasized_from`] decides on its own whether a line has contrast to mark.
-fn emphasize(skip_first: usize) -> impl for<'a> Fn(usize, &'a Line) -> Cow<'a, str> {
-    move |i, line| emphasized_from(line, if i == 0 { skip_first } else { 0 })
+/// [`emphasized_from_with_rich`] decides on its own whether a line has contrast
+/// to mark and only emits extra inline markup when `rich_inline` is `true`.
+fn emphasize(
+    skip_first: usize,
+    rich_inline: bool,
+) -> impl for<'a> Fn(usize, &'a Line) -> Cow<'a, str> {
+    move |i, line| emphasized_from_with_rich(line, if i == 0 { skip_first } else { 0 }, rich_inline)
 }
 
 /// Render one block, or `None` if it is empty after trimming.
-fn render(lines: &[Line], b: &Block) -> Option<String> {
+fn render(lines: &[Line], b: &Block, rich_inline: bool) -> Option<String> {
     let range = &lines[b.start..=b.end];
     // A heading and a list item are each one Markdown line, so a wrapped one is
     // flattened -- but only after the join, which is what rejoins a word
@@ -1235,7 +1251,7 @@ fn render(lines: &[Line], b: &Block) -> Option<String> {
         Kind::Heading(h) => flatten(join_lines_with(range, |_, l| escape_inline(&l.text)))
             .map(|flat| format!("{} {}", "#".repeat(h.level), flat)),
         Kind::Paragraph => {
-            let joined = join_lines_with(range, emphasize(0));
+            let joined = join_lines_with(range, emphasize(0, rich_inline));
             let trimmed = joined.trim();
             // Every line of the paragraph starts a line of output, so each one can
             // open a block construct.
@@ -1243,16 +1259,17 @@ fn render(lines: &[Line], b: &Block) -> Option<String> {
         }
         // The marker word is dropped from the first line and re-emitted as
         // Markdown, so `• text` becomes `- text` and `3. text` keeps its `3.`.
-        Kind::Item { level, marker } => flatten(join_lines_with(range, emphasize(1))).map(|flat| {
-            // The item is one flattened line behind the marker this re-emits, so
-            // only its own content can open a nested construct.
-            format!(
-                "{}{} {}",
-                lists::indent(*level),
-                marker.render(),
-                defuse_block_openers(&flat)
-            )
-        }),
+        Kind::Item { level, marker } => flatten(join_lines_with(range, emphasize(1, rich_inline)))
+            .map(|flat| {
+                // The item is one flattened line behind the marker this re-emits, so
+                // only its own content can open a nested construct.
+                format!(
+                    "{}{} {}",
+                    lists::indent(*level),
+                    marker.render(),
+                    defuse_block_openers(&flat)
+                )
+            }),
     }
 }
 

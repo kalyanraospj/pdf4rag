@@ -340,3 +340,26 @@ fn test_italic_strikeout_sup_sub_inline_styles() {
         "~~old~~ ***note*** H <sub>2</sub> O *x* <sup>2</sup>"
     );
 }
+
+#[test]
+fn test_plain_mode_suppresses_extra_inline_styles_but_keeps_bold() {
+    use crate::text::{STYLE_ITALIC, STYLE_STRIKEOUT, STYLE_SUB, STYLE_SUP};
+
+    let mut line = mkline(
+        "old note H 2 O x 2",
+        &[false, true, false, false, false, false, false],
+    );
+    line.extra_styles = vec![
+        STYLE_STRIKEOUT,
+        STYLE_ITALIC,
+        0,
+        STYLE_SUB,
+        0,
+        STYLE_ITALIC,
+        STYLE_SUP,
+    ];
+    assert_eq!(
+        emphasized_from_with_rich(&line, 0, false),
+        "old **note** H 2 O x 2"
+    );
+}

@@ -268,7 +268,20 @@ const STYLE_BOLD_BIT: u8 = 1 << 7;
 /// Bold still requires contrast against roman text on the same line so wholly
 /// bold headings/code comments are not wrapped. Italic, strikeout, and
 /// superscript/subscript are emitted whenever present on non-hyphenated lines.
+#[cfg(test)]
 pub(crate) fn emphasized_from(line: &Line, skip_words: usize) -> Cow<'_, str> {
+    emphasized_from_with_rich(line, skip_words, true)
+}
+
+/// Same as [`emphasized_from`], with `rich_inline` controlling whether extra
+/// inline styles (`*italic*`, `~~strikeout~~`, `<sup>`, `<sub>`) are emitted.
+/// Plain mode sets `rich_inline = false` so structural Markdown (`#`, lists,
+/// tables, `**bold**` contrast run-ins) is preserved without decorative markup.
+pub(crate) fn emphasized_from_with_rich(
+    line: &Line,
+    skip_words: usize,
+    rich_inline: bool,
+) -> Cow<'_, str> {
     let escaped = escape_inline(&line.text);
     let words: Vec<&str> = escaped.split(' ').collect();
     if line.hyphenated || line.bold_words.len() != words.len() {
@@ -277,7 +290,8 @@ pub(crate) fn emphasized_from(line: &Line, skip_words: usize) -> Cow<'_, str> {
 
     let bold_contrast = line.bold_words.iter().skip(skip_words).any(|b| *b)
         && line.bold_words.iter().skip(skip_words).any(|b| !*b);
-    let has_extra = line.extra_styles.len() == words.len()
+    let has_extra = rich_inline
+        && line.extra_styles.len() == words.len()
         && line.extra_styles.iter().skip(skip_words).any(|&f| f != 0);
 
     if !bold_contrast && !has_extra {

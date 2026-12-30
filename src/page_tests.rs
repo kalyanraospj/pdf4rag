@@ -1372,3 +1372,61 @@ fn render_clip_unions_figures_and_tables() {
     assert_eq!(clip, (49, 99, 401, 421));
     assert_eq!(render_clip(&[], 612.0, 792.0, 1.0), None);
 }
+
+#[test]
+fn test_plain_mode_suppresses_rich_inline_markup_while_full_mode_emits_it() {
+    let mut chars = Vec::new();
+    let mut x = 72.0;
+    let push_word = |out: &mut Vec<Char>,
+                     x: &mut f64,
+                     word: &str,
+                     top: f64,
+                     size: f64,
+                     bold: bool,
+                     italic: bool,
+                     strikeout: bool| {
+        for ch in word.chars() {
+            let adv = size * 0.55;
+            out.push(Char {
+                text: ch,
+                x0: *x,
+                x1: *x + adv,
+                top,
+                bottom: top + size,
+                upright: true,
+                size,
+                angle_deg: 0.0,
+                rotated_bbox: None,
+                bold,
+                italic,
+                strikeout,
+                forced_word_start: false,
+                line_break_hyphen: false,
+            });
+            *x += adv;
+        }
+        *x += size * 0.35;
+    };
+    push_word(&mut chars, &mut x, "Note:", 100.0, 11.0, true, false, false);
+    push_word(
+        &mut chars, &mut x, "italic", 100.0, 11.0, false, true, false,
+    );
+    push_word(
+        &mut chars, &mut x, "struck", 100.0, 11.0, false, false, true,
+    );
+    push_word(&mut chars, &mut x, "ref", 100.0, 11.0, false, false, false);
+    push_word(&mut chars, &mut x, "2", 97.0, 7.0, false, false, false);
+    push_word(
+        &mut chars, &mut x, "prose.", 100.0, 11.0, false, false, false,
+    );
+
+    let style = BodyStyle::from_page(&chars, 792.0);
+    let full_md = texts(&page_elements(&chars, &[], &[], style, false)).join("\n");
+    let plain_md = texts(&page_elements(&chars, &[], &[], style, true)).join("\n");
+
+    assert_eq!(
+        full_md,
+        "**Note:** *italic* ~~struck~~ ref <sup>2</sup> prose."
+    );
+    assert_eq!(plain_md, "**Note:** italic struck ref 2 prose.");
+}

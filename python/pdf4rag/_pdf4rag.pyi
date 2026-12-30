@@ -213,7 +213,10 @@ def parse(
     :param base_url: API base, e.g. ``https://api.openai.com/v1`` (the part
         before ``/chat/completions``). Falls back to ``LLM_BASE_URL``, then
         ``OPENAI_BASE_URL``.
-    :param plain: Emit document content only (no page markers or figure crops).
+    :param plain: Emit clean document content only (omits page markers, figure
+        crops, and decorative inline markup such as ``*italic*``,
+        ``~~strikeout~~``, ``<sup>``, and ``<sub>`` while keeping headings,
+        lists, tables, and ``**bold**`` run-ins).
     :param write_files: Persist Markdown and cropped figure PNGs to disk. When
         ``False``, no directories or asset files are created; when an LLM is
         configured, figure and table crops are encoded in memory.

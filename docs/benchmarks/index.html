@@ -4,12 +4,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Open-Source PDF Benchmarks (opendataloader-bench, DP-Bench &amp; olmOCR) — pdf4rag</title>
-  <meta name="description" content="Auditable pdf4rag benchmarks: 0.9075 official opendataloader-bench (vs Docling, Marker, MinerU), 200-PDF DP-Bench Python &amp; Rust, 10-PDF MIT sample, Ai2 olmOCR-bench, and raw CSVs." />
+  <meta name="description" content="Auditable pdf4rag benchmarks: 0.9074 official opendataloader-bench (vs Docling, Marker, MinerU), 200-PDF DP-Bench Python &amp; Rust, 10-PDF MIT sample, Ai2 olmOCR-bench, and raw CSVs." />
   <link rel="canonical" href="https://pdf4rag.dev/benchmarks/" />
   <meta property="og:site_name" content="pdf4rag" />
   <meta property="og:type" content="article" />
   <meta property="og:title" content="Open-Source PDF Benchmarks — pdf4rag" />
-  <meta property="og:description" content="0.9075 on official opendataloader-bench (816.7 p/s CPU vs Docling, Marker, MinerU), 200-PDF DP-Bench Python &amp; Rust, committed 10-PDF MIT sample, Ai2 olmOCR-bench, and raw CSVs." />
+  <meta property="og:description" content="0.9074 on official opendataloader-bench (1,270.8 p/s CPU vs Docling, Marker, MinerU), 200-PDF DP-Bench Python &amp; Rust, committed 10-PDF MIT sample, Ai2 olmOCR-bench, and raw CSVs." />
   <meta property="og:url" content="https://pdf4rag.dev/benchmarks/" />
   <meta property="og:image" content="https://pdf4rag.dev/og-card.png" />
   <meta property="og:image:width" content="1200" />
@@ -111,7 +111,7 @@
     <section class="hero">
       <h1>Open-Source Benchmarks &amp; Raw Data</h1>
       <p class="deck">
-        Auditable numbers backed by committed artifacts: the unmodified <code>opendataloader-bench</code> evaluator (0.9075 overall vs ML &amp; CPU stacks), 200-PDF Python &amp; Rust DP-Bench CSVs (93.0% Table <abbr title="Tree-Edit-Distance-based Similarity">TEDS</abbr>), a 10-PDF SHA-256-verified MIT sample (including 2 hard/failure cases), Ai2 <code>olmOCR-bench</code>, and CI verification.
+        Auditable numbers backed by committed artifacts: the unmodified <code>opendataloader-bench</code> evaluator (0.9074 overall vs ML &amp; CPU stacks), 200-PDF Python &amp; Rust DP-Bench CSVs (93.0% Table <abbr title="Tree-Edit-Distance-based Similarity">TEDS</abbr>), a 10-PDF SHA-256-verified MIT sample (including 2 hard/failure cases), Ai2 <code>olmOCR-bench</code>, and CI verification.
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="https://github.com/kalyanraospj/pdf4rag/tree/main/benchmark/published_results">Raw CSVs &amp; JSON <span aria-hidden="true">↗</span></a>
@@ -131,7 +131,7 @@
     <section class="prose">
       <h2 id="official-leaderboard">Official <code>opendataloader-bench</code> Evaluator (200 PDFs, vs ML &amp; CPU)</h2>
       <p>
-        Evaluated with unmodified <a href="https://github.com/opendataloader-project/opendataloader-bench"><code>opendataloader-bench/src/evaluator.py</code></a> across 200 real-world PDFs (<a href="https://github.com/kalyanraospj/pdf4rag/blob/main/benchmark/published_results/opendataloader_official_eval.json"><code>opendataloader_official_eval.json</code></a>). <code>pdf4rag</code> ran locally on Apple Silicon CPU in offline <code>parse_batch(..., plain=True)</code> mode (0.2449 s total = 816.7 p/s); all other rows are upstream published leaderboard baselines.
+        Evaluated with unmodified <a href="https://github.com/opendataloader-project/opendataloader-bench"><code>opendataloader-bench/src/evaluator.py</code></a> across 200 real-world PDFs (<a href="https://github.com/kalyanraospj/pdf4rag/blob/main/benchmark/published_results/opendataloader_official_eval.json"><code>opendataloader_official_eval.json</code></a>). <code>pdf4rag</code> ran locally on Apple Silicon CPU in offline <code>parse_batch(..., plain=True)</code> mode (0.1574 s total = 1,270.8 p/s); all other rows are upstream published leaderboard baselines.
       </p>
     </section>
 
@@ -153,11 +153,11 @@
           <tr class="hl">
             <td>pdf4rag (CPU, offline)</td>
             <td>MIT / Apache-2.0</td>
-            <td class="num ok">0.9075</td>
-            <td class="num">0.9295</td>
+            <td class="num ok">0.9074</td>
+            <td class="num">0.9294</td>
             <td class="num">0.9155</td>
             <td class="num ok">0.8456</td>
-            <td class="num ok">0.0012 s</td>
+            <td class="num ok">0.0008 s</td>
           </tr>
           <tr>
             <td>opendataloader-hybrid</td>
@@ -272,7 +272,7 @@
     </div>
 
     <div class="callout">
-      <strong>Reading this table fairly:</strong> <code>opendataloader-hybrid</code> edges <code>pdf4rag</code> slightly on NID (0.9337 vs 0.9295) and TEDS (0.9276 vs 0.9155) using ML fallback at ~380× higher latency per doc. <code>pdf4rag</code> leads overall (0.9075) and MHS (0.8456) on CPU alone; for scanned/raster PDFs, enable <code>pdf4rag</code>'s optional Vision LLM fallback.
+      <strong>Reading this table fairly:</strong> <code>opendataloader-hybrid</code> edges <code>pdf4rag</code> slightly on NID (0.9337 vs 0.9294) and TEDS (0.9276 vs 0.9155) using ML fallback at ~585× higher latency per doc. <code>pdf4rag</code> leads overall (0.9074) and MHS (0.8456) on CPU alone; for scanned/raster PDFs, enable <code>pdf4rag</code>'s optional Vision LLM fallback.
     </div>
 
     <section class="prose">

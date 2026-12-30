@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pdf4rag"
-version = "0.5.3"
+version = "0.5.3.1"
 description = "Fast Python PDF to Markdown, table extraction, 8-strategy RAG chunking, and visual citation library powered by safe Rust and PDFium (MIT / Apache-2.0, zero ML deps)"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -30,8 +30,10 @@ keywords = [
 # On Linux x86_64 the bundled worker embeds a vetted libpdfium.so, so zero
 # runtime dependencies are needed. Other platforms (macOS, Windows, Linux
 # ARM64) pull `pypdfium2` to provide the matching native PDFium shared library.
+# Require >=5.15 so PDFium reports bold font weights reliably across subset fonts
+# (older builds such as 5.6.0 miss bold weights on some heading fonts).
 dependencies = [
-    "pypdfium2>=4.30; platform_system != 'Linux' or platform_machine != 'x86_64'",
+    "pypdfium2>=5.15; platform_system != 'Linux' or platform_machine != 'x86_64'",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

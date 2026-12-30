@@ -4,12 +4,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>pdf4rag — Fast Python &amp; Rust PDF to Markdown &amp; RAG Parser</title>
-  <meta name="description" content="Deterministic MIT/Apache-2.0 Python &amp; Rust PDF to Markdown, 93.0% TEDS tables, 0.9075 opendataloader-bench score (816.7 p/s), 8 RAG chunkers, and visual citations." />
+  <meta name="description" content="Deterministic MIT/Apache-2.0 Python &amp; Rust PDF to Markdown, 93.0% TEDS tables, 0.9074 opendataloader-bench score (1,270.8 p/s), 8 RAG chunkers, and visual citations." />
   <link rel="canonical" href="https://pdf4rag.dev/" />
   <meta property="og:site_name" content="pdf4rag" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="pdf4rag — Fast Python &amp; Rust PDF to Markdown &amp; RAG Parser" />
-  <meta property="og:description" content="0.9075 on opendataloader-bench (816.7 p/s on CPU), 93.0% Table TEDS, 8 built-in RAG chunking strategies, and line-accurate yellow-highlight citations. MIT / Apache-2.0." />
+  <meta property="og:description" content="0.9074 on opendataloader-bench (1,270.8 p/s on CPU), 93.0% Table TEDS, 8 built-in RAG chunking strategies, and line-accurate yellow-highlight citations. MIT / Apache-2.0." />
   <meta property="og:url" content="https://pdf4rag.dev/" />
   <meta property="og:image" content="https://pdf4rag.dev/og-card.png" />
   <meta property="og:image:width" content="1200" />
@@ -17,7 +17,7 @@
   <meta property="og:image:alt" content="pdf4rag Python and Rust PDF to Markdown and RAG parser benchmarks" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="pdf4rag — Fast Python &amp; Rust PDF to Markdown &amp; RAG Parser" />
-  <meta name="twitter:description" content="0.9075 on opendataloader-bench (816.7 p/s CPU), 174.3 p/s PyO3, 93.0% Table TEDS, 8 RAG chunkers, yellow-highlight citations. MIT / Apache-2.0." />
+  <meta name="twitter:description" content="0.9074 on opendataloader-bench (1,270.8 p/s CPU), 174.3 p/s PyO3, 93.0% Table TEDS, 8 RAG chunkers, yellow-highlight citations. MIT / Apache-2.0." />
   <meta name="twitter:image" content="https://pdf4rag.dev/og-card.png" />
   <link rel="icon" href="favicon.svg" type="image/svg+xml" />
   <link rel="alternate icon" href="favicon.ico" />
@@ -131,8 +131,8 @@
 
     <div class="metrics" role="region" aria-label="Key benchmark highlights">
       <div class="metric">
-        <div class="metric-val">0.9075</div>
-        <div class="metric-label">Official <code>opendataloader-bench</code> overall (816.7 p/s CPU)</div>
+        <div class="metric-val">0.9074</div>
+        <div class="metric-label">Official <code>opendataloader-bench</code> overall (1,270.8 p/s CPU)</div>
       </div>
       <div class="metric">
         <div class="metric-val">174.3 p/s</div>
@@ -182,11 +182,11 @@
               <tr class="row-lead">
                 <td>pdf4rag (CPU, offline)</td>
                 <td>MIT / Apache-2.0</td>
-                <td class="num best">0.9075</td>
-                <td class="num">0.9295</td>
+                <td class="num best">0.9074</td>
+                <td class="num">0.9294</td>
                 <td class="num">0.9155</td>
                 <td class="num best">0.8456</td>
-                <td class="num best">0.0012 s</td>
+                <td class="num best">0.0008 s</td>
               </tr>
               <tr>
                 <td>opendataloader-hybrid</td>
@@ -325,7 +325,7 @@
       </div>
 
       <div class="bench-notes">
-        <p><strong>Methodology &amp; Rust scale:</strong> 816.7 p/s uses <code>parse_batch(..., plain=True)</code> under upstream <code>evaluator.py</code> (91.55% TEDS across all 200 PDFs vs 93.0% in the local 42-table DP-Bench runner); 174.3 p/s measures isolated full-mode runs. Native Rust CLI: 55.9 wall p/s at 45.2 MB RSS (<code>-w 4 --plain</code>) and 0.436 s (22,953 p/s) on 10,000 synthetic pages (352 Rust tests, zero <code>unsafe</code>).</p>
+        <p><strong>Methodology &amp; Rust scale:</strong> 1,270.8 p/s uses <code>parse_batch(..., plain=True)</code> under upstream <code>evaluator.py</code> (91.55% TEDS across all 200 PDFs vs 93.0% in the local 42-table DP-Bench runner); 174.3 p/s measures isolated full-mode runs. Native Rust CLI: 55.9 wall p/s at 45.2 MB RSS (<code>-w 4 --plain</code>) and 0.436 s (22,953 p/s) on 10,000 synthetic pages (354 Rust tests, zero <code>unsafe</code>).</p>
         <p><strong>Honest caveats:</strong> Upstream leaderboard baselines come from <code>opendataloader-bench</code>. Offline <code>--no-llm</code> mode does not run OCR on image-only scans or raster tables (<code>olmOCR-bench</code> all-120 incl. 8 scans: <strong>57.1%</strong> vs PyMuPDF4LLM 45.1%); configure any OpenAI-compatible Vision LLM endpoint for scanned PDFs.</p>
       </div>
 

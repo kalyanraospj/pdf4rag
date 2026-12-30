@@ -1,13 +1,15 @@
 {
   "evaluator": "opendataloader-project/opendataloader-bench/src/evaluator.py (unmodified)",
   "document_count": 200,
+  "pdf4rag_version": "0.5.3.1",
+  "date": "2026-12-30",
   "pdf4rag": {
-    "total_elapsed_s": 0.2449,
-    "elapsed_per_doc_s": 0.00122,
-    "pages_per_s": 816.7,
+    "total_elapsed_s": 0.1574,
+    "elapsed_per_doc_s": 0.00079,
+    "pages_per_s": 1270.8,
     "metrics": {
-      "overall": 0.9075,
-      "nid": 0.9295,
+      "overall": 0.9074,
+      "nid": 0.9294,
       "nid_s": 0.9271,
       "teds": 0.9155,
       "teds_s": 0.9257,
@@ -18,12 +20,12 @@
   "leaderboard": [
     {
       "engine": "pdf4rag (ours, CPU)",
-      "license": "MIT",
-      "overall": 0.9075,
-      "nid": 0.9295,
+      "license": "MIT OR Apache-2.0",
+      "overall": 0.9074,
+      "nid": 0.9294,
       "teds": 0.9155,
       "mhs": 0.8456,
-      "elapsed_per_doc": 0.00122
+      "elapsed_per_doc": 0.00079
     },
     {
       "engine": "opendataloader-hybrid",

@@ -7,6 +7,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.3.1] - 2026-12-30
+
+### Fixed
+
+- **Clean `plain=True` / `--plain` Markdown output (`src/inline.rs`, `src/structure.rs`, `src/page.rs`)**: suppressed decorative rich inline markup (`*italic*`, `~~strikeout~~`, `<sup>`, `<sub>`) and skipped strikeout vector-rule scanning in plain mode while preserving headings, lists, tables, and `**bold**` contrast run-ins (default `plain=False` mode unchanged). Restores `#1` overall (`0.9074`) and `#1` MHS (`0.8456`) on unmodified `opendataloader-bench`.
+- **Minimum `pypdfium2>=5.15` dependency (`pyproject.toml`)**: bumped the non-`x86_64`-Linux `pypdfium2` floor from `>=4.30` to `>=5.15` so older pinned `libpdfium` builds (such as `5.6.0`) are upgraded automatically and bold font weights are reported reliably across subset fonts.
+
 ## [0.5.3] - 2026-12-29
 
 ### Added

@@ -173,11 +173,24 @@ jobs:
       - uses: actions/checkout@v7
       - name: Verify release tag matches Cargo.toml and pyproject.toml
         run: |
-          tag_ver="${GITHUB_REF_NAME#v}"
-          cargo_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
-          py_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
-          echo "tag=$tag_ver cargo=$cargo_ver pyproject=$py_ver"
-          test "$tag_ver" = "$cargo_ver" && test "$tag_ver" = "$py_ver"
+          python3 - "$GITHUB_REF_NAME" <<'PY'
+          import re, sys, tomllib
+
+          tag_ver = sys.argv[1].removeprefix("v")
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["package"]["version"]
+          with open("pyproject.toml", "rb") as f:
+              py_ver = tomllib.load(f)["project"]["version"]
+
+          print(f"tag={tag_ver} cargo={cargo_ver} pyproject={py_ver}")
+          # Exact match for standard releases, or PEP 440 micro release (e.g.
+          # 0.5.3.1 with Cargo.toml 0.5.3) for PyPI-only hotfixes.
+          cargo_ok = tag_ver == cargo_ver or bool(
+              re.fullmatch(re.escape(cargo_ver) + r"\.[0-9]+", tag_ver)
+          )
+          if tag_ver != py_ver or not cargo_ok:
+              sys.exit("Release tag version mismatch")
+          PY
       - uses: actions/download-artifact@v8
         with:
           pattern: wheel-*

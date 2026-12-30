@@ -29,7 +29,7 @@ use crate::layout::{reading_order, Item, ItemKind};
 use crate::markdown::table_to_markdown_or_html;
 use crate::pdf::{extract_chars_in_box, extract_page_geometry, PageGeometry};
 use crate::structure::{
-    lines_to_blocks_with_styles, BodyStyle, HeadingStyleMeta, MIN_PROSE_BODY_INK,
+    lines_to_blocks_with_options, BodyStyle, HeadingStyleMeta, MIN_PROSE_BODY_INK,
 };
 use crate::tables::{
     extend_open_frame_headers, extend_table_headers_above_selected, extract_spanned_table,
@@ -1728,8 +1728,11 @@ fn page_assembled_with_active_figures(
                 .iter()
                 .map(|&k| &group.rot_chars[k])
                 .collect();
-            let (pblocks, rot_hstyles) =
-                lines_to_blocks_with_styles(&extract_lines(&block_chars, tol), group.rot_style);
+            let (pblocks, rot_hstyles) = lines_to_blocks_with_options(
+                &extract_lines(&block_chars, tol),
+                group.rot_style,
+                !plain,
+            );
             let mut text = String::new();
             for (i, pb) in pblocks.iter().enumerate() {
                 if i > 0 {
@@ -1823,7 +1826,7 @@ fn page_assembled_with_active_figures(
             .map(|c| BBox::new(c.x0, c.top, c.x1, c.bottom))
             .reduce(|a, b| a.union(&b));
         let lines = extract_lines(&region_chars, tol);
-        let (pblocks, hstyles) = lines_to_blocks_with_styles(&lines, style);
+        let (pblocks, hstyles) = lines_to_blocks_with_options(&lines, style, !plain);
         if pblocks.is_empty() {
             return;
         }
@@ -2226,11 +2229,12 @@ pub(crate) fn parse_page_local(
                     .then_some((0.0, 0.0, page_width, page_height))
             })
     };
-    let mut chars = extract_chars_in_box(&text, page_height, visible_box);
-    mark_strikeout_chars(&mut chars, &geom);
-    let style = BodyStyle::from_page(&chars, page_height);
-
     let plain = opts.plain || plain_output();
+    let mut chars = extract_chars_in_box(&text, page_height, visible_box);
+    if !plain {
+        mark_strikeout_chars(&mut chars, &geom);
+    }
+    let style = BodyStyle::from_page(&chars, page_height);
     let tables = find_tables(&geom);
     let figures = find_figures(&geom, &tables, &chars);
     let num_images = geom.images.len();
