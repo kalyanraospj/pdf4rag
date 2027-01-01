@@ -30,7 +30,7 @@
 #          docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/pyo3/maturin:latest
 # Then rebuild and run the tests -- `docker build` is a CI job, so a bad bump
 # surfaces there.
-FROM ghcr.io/pyo3/maturin@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c AS builder
+FROM ghcr.io/pyo3/maturin@sha256:dad778e86dbe868abc7664845049f20f1be6f1e4517ed6f104222b5dcd0ac4c5 AS builder
 WORKDIR /io
 COPY . .
 RUN cargo build --release --bin pdf4rag \
